@@ -122,7 +122,8 @@ for package in jq libjq1 libonig5 nginx nginx-common dnsutils bind9-dnsutils pyt
     ! is_installed "$package" || { echo "应删除 $package"; printf '%s\n' "$output"; exit 1; }
 done
 is_installed libssl3 && is_installed python3 && is_installed iproute2 && is_installed libbpf1 || exit 1
-[[ "$output" == *'certbot'*'已保留'* || "$output" == *'已保留'*'certbot'* ]]
+# 报告按实际剩余：被用户软件依赖而保留的依赖包（liblmdb0 不是候选）也要列出，且不能声称已恢复到安装前。
+[[ "$output" == *'已保留'*'certbot'* && "$output" == *'已保留'*'liblmdb0'* && "$output" != *'恢复到安装前'* ]]
 # 缓存：只删已卸载软件包的 .deb；保留仍安装的包和安装前就有的缓存。
 [[ ! -e "$APT_ARCHIVES/jq_1.0_amd64.deb" && ! -e "$APT_ARCHIVES/nginx_1.0_amd64.deb" ]]
 [[ -e "$APT_ARCHIVES/certbot_1.0_amd64.deb" && -e "$APT_ARCHIVES/liblmdb0_1.0_amd64.deb" && -e "$APT_ARCHIVES/python3_3.11_amd64.deb" ]]
@@ -237,4 +238,43 @@ is_installed unzip && is_installed nginx || exit 1 # 时间窗外或命令行不
 unset -f stat
 APT_HISTORY=/nonexistent/vless-apt-history
 [[ -z "$(load_package_record)" ]] # 新版本：节点目录无记录且无历史时为空记录
-printf '软件包记录、依赖保护、在用/改配置保护、缓存清理、安装回滚与旧版历史恢复测试通过\n'
+
+# 8. cleanup-packages：节点已被旧版本卸载后，按完整 apt 历史（含轮转日志）清理本脚本装过、至今仍在的包。
+reset_system; rm -rf "$CONFIG_DIR"
+need_root() { :; }
+apt-get install -y nginx certbot user-tool >/dev/null
+apt-get install -y jq unzip >/dev/null
+APT_HISTORY="$TEST_DIR/history2.log"
+# 较旧的轮转日志：本脚本的自有域名安装事务（早于任何时间窗也计入）。
+printf '%s\n' 'Start-Date: 2026-01-02  10:00:00' 'Commandline: apt-get install -y nginx certbot' \
+    'Install: nginx:amd64 (1.0), nginx-common:amd64 (1.0, automatic), certbot:amd64 (1.0), python3-certbot:amd64 (1.0, automatic), python3-acme:amd64 (1.0, automatic)' \
+    'End-Date: 2026-01-02  10:00:30' '' | gzip -c > "$APT_HISTORY.2.gz"
+printf '%s\n' 'Start-Date: 2026-02-01  10:00:00' 'Commandline: apt-get install -y jq unzip' \
+    'Install: jq:amd64 (1.0), libjq1:amd64 (1.0, automatic), libonig5:amd64 (1.0, automatic), unzip:amd64 (6.0)' \
+    'End-Date: 2026-02-01  10:00:10' '' | gzip -c > "$APT_HISTORY.1.gz"
+# 之后用户自己卸载并重新安装了 unzip：最近一次安装不是本脚本，必须保留。
+printf '%s\n' 'Start-Date: 2026-03-01  10:00:00' 'Commandline: apt install unzip' 'Install: unzip:amd64 (6.0)' \
+    'End-Date: 2026-03-01  10:00:05' '' 'Start-Date: 2026-03-02  10:00:00' 'Commandline: apt install user-tool' \
+    'Install: user-tool:amd64 (1.0)' 'End-Date: 2026-03-02  10:00:05' > "$APT_HISTORY"
+record="$(packages_from_history all)"
+[[ "$(package_field installed "$record" | tr '\n' ' ')" == 'certbot jq libjq1 libonig5 nginx nginx-common python3-acme python3-certbot ' ]]
+# 节点或自有域名目录仍在时拒绝，引导使用 uninstall。
+touch "$MARKER" 2>/dev/null || { mkdir -p "$CONFIG_DIR"; touch "$MARKER"; }
+[[ "$( (cleanup_packages) 2>&1 )" == *'请使用'*'uninstall'* ]]
+rm -rf "$CONFIG_DIR"
+# 取消：不做任何修改。
+confirm() { return 1; }
+before="$(cat "$STATE/installed")"; : > "$STATE/log"
+[[ "$(cleanup_packages 2>&1)" == *'已取消'* && "$(cat "$STATE/installed")" == "$before" ]]
+if grep -q '^purge ' "$STATE/log"; then echo '取消后不应调用 apt'; exit 1; fi
+# 确认：卸载本脚本的包；用户自己的 unzip、user-tool 及其依赖保留。
+confirm() { return 0; }
+output="$(cleanup_packages 2>&1)"
+for package in nginx nginx-common certbot python3-certbot python3-acme jq libjq1 libonig5; do
+    ! is_installed "$package" || { echo "应删除 $package"; printf '%s\n' "$output"; exit 1; }
+done
+is_installed unzip && is_installed user-tool && is_installed liblmdb0 && is_installed python3 || exit 1
+# 再次运行：没有可清理的包。
+[[ "$(cleanup_packages 2>&1)" == *'未发现本脚本安装且仍在系统中的软件包'* ]]
+APT_HISTORY=/nonexistent/vless-apt-history
+printf '软件包记录、依赖保护、在用/改配置保护、缓存清理、安装回滚、旧版历史恢复与 cleanup-packages 测试通过\n'
