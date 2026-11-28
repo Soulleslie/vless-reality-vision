@@ -266,7 +266,7 @@ rm -rf "$CONFIG_DIR"
 confirm() { return 1; }
 before="$(cat "$STATE/installed")"; : > "$STATE/log"
 [[ "$(cleanup_packages 2>&1)" == *'已取消'* && "$(cat "$STATE/installed")" == "$before" ]]
-if grep -q '^purge ' "$STATE/log"; then echo '取消后不应调用 apt'; exit 1; fi
+if grep -q '^purge 0' "$STATE/log"; then echo '取消后不应真实卸载'; exit 1; fi
 # 确认：卸载本脚本的包；用户自己的 unzip、user-tool 及其依赖保留。
 confirm() { return 0; }
 output="$(cleanup_packages 2>&1)"
@@ -276,5 +276,25 @@ done
 is_installed unzip && is_installed user-tool && is_installed liblmdb0 && is_installed python3 || exit 1
 # 再次运行：没有可清理的包。
 [[ "$(cleanup_packages 2>&1)" == *'未发现本脚本安装且仍在系统中的软件包'* ]]
+# 仅剩被用户软件依赖的包（liblmdb0 ← user-tool）：模拟后直接说明，不询问、不调用真实卸载。
+reset_system
+apt-get install -y user-tool >/dev/null
+printf '%s\n' 'Start-Date: 2026-04-01  10:00:00' 'Commandline: apt-get install -y dnsutils' \
+    'Install: liblmdb0:amd64 (1.0, automatic)' 'End-Date: 2026-04-01  10:00:05' > "$APT_HISTORY"
+rm -f "$APT_HISTORY".*.gz
+confirm() { echo '不应询问'; return 1; }
+: > "$STATE/log"
+output="$(cleanup_packages 2>&1)"
+[[ "$output" == *'liblmdb0'* && "$output" == *'没有可以安全卸载的软件包'* && "$output" != *'不应询问'* ]] || { printf '%s\n' "$output"; exit 1; }
+if grep -q '^purge 0' "$STATE/log"; then echo '模拟阶段不得真实卸载'; exit 1; fi
+is_installed liblmdb0 || exit 1
+# 有可卸载的包时，确认提示前列出模拟通过的包。
+apt-get install -y jq >/dev/null
+printf '%s\n' '' 'Start-Date: 2026-04-02  10:00:00' 'Commandline: apt-get install -y jq' \
+    'Install: jq:amd64 (1.0), libjq1:amd64 (1.0, automatic), libonig5:amd64 (1.0, automatic)' 'End-Date: 2026-04-02  10:00:05' >> "$APT_HISTORY"
+confirm() { return 1; }
+output="$(cleanup_packages 2>&1)"
+[[ "$output" == *'模拟通过，将卸载：jq '* && "$output" == *'已取消'* ]] || { printf '%s\n' "$output"; exit 1; }
+is_installed jq || exit 1
 APT_HISTORY=/nonexistent/vless-apt-history
 printf '软件包记录、依赖保护、在用/改配置保护、缓存清理、安装回滚、旧版历史恢复与 cleanup-packages 测试通过\n'
