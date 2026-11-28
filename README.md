@@ -181,6 +181,8 @@ v2.7.0 `update` 可指定 Xray 正式稳定版（如 `update v26.1.18`），用�
 
 v2.7.1 卸载与安装回滚恢复到安装前的软件包状态：记录本脚本每次 apt 安装新增的软件包与 `.deb` 缓存，卸载时逐个模拟后 purge 本脚本安装的 Nginx、Certbot、dnsutils、jq 等及其依赖，并清理 Nginx 默认网页与新建的空目录；被其他软件依赖、仍在使用或配置已修改的包保留。旧版本节点从 apt 历史恢复记录。安装失败或取消时同样撤销本次新装的软件包。
 
+v2.7.2 新增 `cleanup-packages`：节点已被 v2.7.0 及更早版本卸载、只遗留软件包时，从完整 apt 历史（含轮转日志）识别本脚本安装且仍在的软件包，确认后安全卸载。历史识别改为按每个包最近一次安装判断，之后被用户用其他命令重新安装的包不再视为本脚本的。
+
 ## 执行速度优化
 
 v2.2.2 的优化只调整内部调度。普通模式、自有域名、IP/域名切换、TFO、VLESS Encryption、证书续期和安全检查的功能保持不变：
@@ -416,7 +418,17 @@ Nginx 保留请求体、超时、持久连接次数等温和约束。`xver=0` �
 - 软件包的配置文件被修改过；
 - 属于 apt/dpkg/systemd 等系统必需包。
 
-v2.7.0 及更早版本安装的节点没有此记录。卸载时会从 `/var/log/apt/history.log` 中识别本脚本在安装期间执行的固定格式安装命令（节点目录创建时间前后），据此恢复记录；识别不到的软件包保留。若用旧版本卸载后已遗留软件包，可在确认没有其他用途后手动执行 `apt-get purge nginx nginx-common certbot python3-certbot-dns-cloudflare && apt-get autoremove --purge`。
+v2.7.0 及更早版本安装的节点没有此记录。卸载时会从 `/var/log/apt/history.log`（含轮转日志）中识别本脚本在安装期间执行的固定格式安装命令（节点目录创建时间前后），据此恢复记录；识别不到的软件包保留。某个包若之后又被其他命令重新安装过，视为用户自己安装，不会卸载。
+
+#### 已用旧版本卸载的节点：cleanup-packages
+
+节点已经用 v2.7.0 及更早版本卸载、只遗留了软件包时，下载新版脚本运行：
+
+```bash
+wget -O /root/vless-reality-setup.sh https://raw.githubusercontent.com/Soulleslie/vless-reality-vision/main/install.sh && bash /root/vless-reality-setup.sh cleanup-packages
+```
+
+它在完整的 apt 历史中查找本脚本固定格式的安装命令，列出由本脚本安装且仍在系统中的软件包，确认后按上述同样的模拟与保护规则卸载，并清理 Nginx 默认网页、空目录和对应的 `.deb` 缓存。节点或自有域名目录仍存在时拒绝运行，请改用 `uninstall`。清理完成后可删除下载的脚本：`rm -f /root/vless-reality-setup.sh`。
 
 无法也不应回退的系统记录：apt 软件源索引（`apt-get update` 下载的列表缓存）、`/var/log/apt`、`dpkg.log` 与 systemd journal 中的历史日志。它们不影响系统行为，删除日志会破坏审计记录。
 
@@ -465,6 +477,7 @@ vless-reality update v26.1.18      切换到指定稳定版（可回退）
 vless-reality self-update          更新管理脚本（不重启 Xray、不改节点）
 vless-reality log -f               实时查看日志
 vless-reality uninstall            卸载并清理
+vless-reality cleanup-packages     清理旧版本卸载后遗留的、本脚本安装的软件包
 ```
 
 安装前也可以运行 `/root/vless-reality-setup.sh sni-best` 查看测速结果；该命令只显示候选域名，不会安装或修改节点。

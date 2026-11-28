@@ -6,7 +6,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION='2.7.1'
+SCRIPT_VERSION='2.7.2'
 SCRIPT_PATH="${BASH_SOURCE[0]}"
 XRAY_API='https://api.github.com/repos/XTLS/Xray-core/releases'
 XRAY_BIN='/usr/local/bin/xray'
@@ -235,20 +235,27 @@ apt_install_tracked() {
     return "$rc"
 }
 history_time() { if (( $1 > 0 )); then date -d "@$1" '+%F  %T'; fi; }
-# 2.7.0 及更早版本没有软件包记录：从 apt 历史中找出本脚本在安装期间执行的依赖安装事务。
-# 只认本脚本固定生成的命令行（apt-get install -y + 固定顺序的固定包名），并限定在安装时间附近。
+# 2.7.0 及更早版本没有软件包记录：从 apt 历史中找出本脚本执行的依赖安装事务。
+# 只认本脚本固定生成的命令行（apt-get install -y + 固定顺序的固定包名）。卸载时限定在安装时间附近；
+# 参数 all（cleanup-packages，节点已被旧版本卸载）不限时间。某包最近一次安装若来自其他命令，视为用户自己安装。
 packages_from_history() {
-    local node_at=0 self_at=0 file files=() rows name version deb
-    node_at="$(stat -c %W -- "$CONFIG_DIR" 2>/dev/null)" || node_at=0
-    [[ "$node_at" =~ ^[1-9][0-9]*$ ]] || node_at=0
-    if self_exists; then self_at="$(stat -c %Y -- "$SELF_DIR/.owned" 2>/dev/null)" || self_at=0; fi
-    [[ "$self_at" =~ ^[1-9][0-9]*$ ]] || self_at=0
-    (( node_at || self_at )) || return 1
-    for file in "$APT_HISTORY" "$APT_HISTORY".1.gz; do
-        if [[ -f "$file" && ! -L "$file" ]]; then files+=("$file"); fi
+    local mode="${1:-window}" node_at=0 self_at=0 file files=() rows name version deb index
+    if [[ "$mode" != all ]]; then
+        node_at="$(stat -c %W -- "$CONFIG_DIR" 2>/dev/null)" || node_at=0
+        [[ "$node_at" =~ ^[1-9][0-9]*$ ]] || node_at=0
+        if self_exists; then self_at="$(stat -c %Y -- "$SELF_DIR/.owned" 2>/dev/null)" || self_at=0; fi
+        [[ "$self_at" =~ ^[1-9][0-9]*$ ]] || self_at=0
+        (( node_at || self_at )) || return 1
+    fi
+    # 按时间从旧到新：history.log.N.gz … history.log.1.gz、history.log。
+    for ((index = 30; index >= 1; index--)); do
+        for file in "$APT_HISTORY.$index.gz" "$APT_HISTORY.$index"; do
+            if [[ -f "$file" && ! -L "$file" ]]; then files+=("$file"); fi
+        done
     done
+    if [[ -f "$APT_HISTORY" && ! -L "$APT_HISTORY" ]]; then files+=("$APT_HISTORY"); fi
     (( ${#files[@]} )) || return 1
-    rows="$(zcat -f -- "${files[@]}" | awk \
+    rows="$(zcat -f -- "${files[@]}" | awk -v all="$([[ "$mode" == all ]] && printf 1 || printf 0)" \
         -v node_from="$(history_time $((node_at ? node_at - 3600 : 0)))" -v node_to="$(history_time $((node_at ? node_at + 600 : 0)))" \
         -v self_from="$(history_time $((self_at ? self_at - 3600 : 0)))" -v self_to="$(history_time $((self_at ? self_at + 3600 : 0)))" '
         function ordered(command, allowed,   words, names, count, total, i, j) {
@@ -262,20 +269,27 @@ packages_from_history() {
             }
             return 1
         }
-        function within(from, to) { return from != "" && start >= from && start <= to }
+        function within(from, to) { return all || (from != "" && start >= from && start <= to) }
         /^Start-Date: / { start = substr($0, 13); command = ""; installed = "" }
         /^Commandline: / { command = substr($0, 14) }
         /^Install: / { installed = substr($0, 10) }
         /^End-Date: / {
             if (installed == "") next
-            if (!((within(node_from, node_to) && (ordered(command, "curl jq unzip openssl iproute2 procps ca-certificates") || ordered(command, "dnsutils"))) \
-                || (within(self_from, self_to) && ordered(command, "dnsutils nginx certbot python3-cryptography python3-certbot-dns-cloudflare")))) next
+            ours = (within(node_from, node_to) && (ordered(command, "curl jq unzip openssl iproute2 procps ca-certificates") || ordered(command, "dnsutils"))) \
+                || (within(self_from, self_to) && ordered(command, "dnsutils nginx certbot python3-cryptography python3-certbot-dns-cloudflare"))
             count = split(installed, entries, /\), /)
             for (i = 1; i <= count; i++) {
                 name = entries[i]; sub(/[ :].*/, "", name)
                 version = entries[i]; sub(/^[^(]*\(/, "", version); sub(/[,)].*/, "", version)
-                print "installed " name " " version
-                if (entries[i] !~ /, automatic\)?$/) print "requested " name
+                owner[name] = ours; versions[name] = version
+                manual[name] = (entries[i] !~ /, automatic\)?$/)
+            }
+        }
+        END {
+            for (name in owner) {
+                if (!owner[name]) continue
+                print "installed " name " " versions[name]
+                if (manual[name]) print "requested " name
                 if (name == "nginx") { print "www_created"; print "www_html_created" }
             }
         }')" || return 1
@@ -299,6 +313,28 @@ load_package_record() {
     else
         packages_from_history 2>/dev/null || true
     fi
+}
+# 节点已被 2.7.0 及更早版本卸载时，单独清理当时安装、至今仍在的软件包。
+cleanup_packages() {
+    need_root
+    [[ $# == 0 ]] || fail "用法：$(cmd_name) cleanup-packages"
+    [[ ! -e "$MARKER" && ! -L "$MARKER" ]] || fail "节点仍已安装：请使用 $(cmd_name) uninstall，卸载时会一并清理本脚本安装的软件包。"
+    [[ ! -e "$SELF_DIR" && ! -L "$SELF_DIR" ]] || fail "仍有自有域名资源：请先运行 $(cmd_name) uninstall 清理。"
+    need_command apt-get
+    need_command dpkg-query
+    local record current
+    record="$(packages_from_history all 2>/dev/null)" || record=''
+    current="$(LC_ALL=C comm -12 <(package_field installed "$record") <(installed_packages))"
+    if [[ -z "$current" ]]; then
+        ok '未发现本脚本安装且仍在系统中的软件包。'
+        return 0
+    fi
+    say '根据 apt 历史，以下软件包由本脚本安装，目前仍在系统中：'
+    say "  $(tr '\n' ' ' <<< "$current")"
+    say '卸载前会逐个模拟：被其他软件依赖、Nginx 仍有其他站点、存在其他证书或配置被修改的软件包会保留。'
+    warn '若其中有你之后自己也在使用的软件，请选择 N。'
+    confirm '确定卸载这些软件包？[y/N]：' || { say '已取消，未做任何修改。'; return 0; }
+    remove_recorded_packages "$record"
 }
 package_removal_notice() {
     local requested count
@@ -4311,6 +4347,7 @@ VLESS + REALITY + Vision 节点管理脚本 v${SCRIPT_VERSION}
   update [版本]                升级 Xray-core 到最新稳定版，或切换到指定稳定版（可回退）
   self-update                  更新本管理脚本（不重启 Xray、不改节点）
   uninstall                    卸载并清理
+  cleanup-packages             清理旧版本（≤2.7.0）卸载后遗留的、本脚本安装的软件包
 EOF
 }
 
@@ -4496,6 +4533,7 @@ main() {
         __update-apply) shift; update_xray "$@" ;;
         self-update) shift; manager_update "$@" ;;
         uninstall) uninstall_node ;;
+        cleanup-packages) shift; cleanup_packages "$@" ;;
         [1-9]|1[0-7]|19|2[0-7])
             need_root
             warn '数字命令参数沿用旧编号；交互菜单已重新编号，建议使用 install-self/show/uninstall 等命名命令。' >&2
