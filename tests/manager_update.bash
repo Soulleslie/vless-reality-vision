@@ -5,6 +5,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [[ "${1:-}" == --child-menu ]]; then
     # shellcheck source=/dev/null
     source <(sed '$d' "$ROOT/install.sh")
+    APT_HISTORY=/nonexistent/vless-apt-history # 测试不得读取主机的 apt 历史。
     MARKER="$TEST_DIR_CHILD/no-marker"; MANAGER="$TEST_DIR_CHILD/manager"; SHORTCUT="$TEST_DIR_CHILD/shortcut"
     need_root() { :; }
     manager_update() { cp "$MANAGER" "$MANAGER.new" && mv -f "$MANAGER.new" "$MANAGER" && say 'TEST: replaced'; }
@@ -12,6 +13,7 @@ if [[ "${1:-}" == --child-menu ]]; then
 fi
 # shellcheck source=/dev/null
 source <(sed '$d' "$ROOT/install.sh")
+APT_HISTORY=/nonexistent/vless-apt-history # 测试不得读取主机的 apt 历史。
 TEST_DIR="$(mktemp -d)"; trap 'rm -rf -- "$TEST_DIR"' EXIT
 MANAGER="$TEST_DIR/vless-reality-setup.sh"; SELF_DIR="$TEST_DIR/no-self"; CONFIG_DIR="$TEST_DIR/no-config"
 LINK_FILE="$TEST_DIR/link.txt"; XRAY_BIN="$TEST_DIR/bin/xray"; TFO_SYSCTL="$TEST_DIR/tfo.conf"

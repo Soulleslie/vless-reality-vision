@@ -3,6 +3,7 @@ set -Eeuo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=/dev/null
 source <(sed '$d' "$ROOT/install.sh")
+APT_HISTORY=/nonexistent/vless-apt-history # 测试不得读取主机的 apt 历史。
 TEST_DIR="$(mktemp -d)"; trap 'rm -rf "$TEST_DIR"' EXIT
 CONFIG_DIR="$TEST_DIR/xray"; CONFIG="$CONFIG_DIR/config.json"; MARKER="$CONFIG_DIR/.vless-reality-owned"
 SELF_DIR="$TEST_DIR/self"; LINK_FILE="$TEST_DIR/link"

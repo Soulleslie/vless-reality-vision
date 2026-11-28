@@ -4,6 +4,7 @@ set -Eeuo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=/dev/null
 source <(sed '$d' "$ROOT/install.sh")
+APT_HISTORY=/nonexistent/vless-apt-history # 测试不得读取主机的 apt 历史。
 [[ $EUID == 0 && -f /.dockerenv ]] || exit 1
 SELF_METHOD=http; SELF_EMAIL=admin@example.test; SNI=node.example.test
 mkdir -p "$SELF_DIR/"{acme,logs,work}

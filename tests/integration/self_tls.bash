@@ -4,6 +4,7 @@ set -Eeuo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=/dev/null
 source <(sed '$d' "$ROOT/install.sh")
+APT_HISTORY=/nonexistent/vless-apt-history # 测试不得读取主机的 apt 历史。
 XRAY_BIN="${1:?请指定官方 Xray 二进制}"
 TEST_DIR="$(mktemp -d)"; server_pid=''; http_pid=''; https_pid=''
 trap 'for pid in "$server_pid" "$http_pid" "$https_pid"; do [[ -z "$pid" ]] || kill "$pid" 2>/dev/null || true; done; nginx -s quit 2>/dev/null || true; rm -rf "$TEST_DIR"' EXIT

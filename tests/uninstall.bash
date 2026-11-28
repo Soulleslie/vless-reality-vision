@@ -4,6 +4,7 @@ set -Eeuo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # 只加载函数，不执行脚本末尾的 main。
 source <(sed '$d' "$ROOT/install.sh")
+APT_HISTORY=/nonexistent/vless-apt-history # 测试不得读取主机的 apt 历史。
 need_root() { :; }
 confirm() { return 0; }
 account_present=1
@@ -141,8 +142,17 @@ account_present=1
 group_present=1
 make_fixture
 rm -f -- "$CONFIG_DIR/foreign-file"
-uninstall_node >/dev/null
-[[ ! -e "$CONFIG_DIR" ]]
+# 软件包记录：卸载前读取、随节点目录删除，并在所有文件清理完成后最后卸载软件包。
+printf '%s\ninstalled jq\nrequested jq\n' "$PACKAGE_RECORD_HEADER" > "$(package_record_file)"
+(
+    remove_recorded_packages() {
+        [[ ! -e "$CONFIG_DIR" && ! -e "$MANAGER" && ! -e "$XRAY_BIN" ]] || return 1
+        printf '%s\n' "$1" > "$TEST_DIR/package-call"
+    }
+    uninstall_node >/dev/null
+)
+[[ ! -e "$CONFIG_DIR" && "$(< "$TEST_DIR/package-call")" == $'installed jq\nrequested jq' ]]
+account_present=0; group_present=0
 
 make_fixture
 rm() {

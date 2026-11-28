@@ -5,6 +5,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [[ "${1:-}" == --read ]]; then
     # shellcheck source=/dev/null
     source <(sed '$d' "$ROOT/install.sh")
+    APT_HISTORY=/nonexistent/vless-apt-history # 测试不得读取主机的 apt 历史。
     original_terminal="$(stty -g)"
     if value="$(self_read_cf_token)"; then
         [[ "$value" == hidden_input_fixture_token_1234567890 && "$(stty -g)" == "$original_terminal" ]]

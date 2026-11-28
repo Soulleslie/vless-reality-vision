@@ -6,7 +6,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION='2.7.0'
+SCRIPT_VERSION='2.7.1'
 SCRIPT_PATH="${BASH_SOURCE[0]}"
 XRAY_API='https://api.github.com/repos/XTLS/Xray-core/releases'
 XRAY_BIN='/usr/local/bin/xray'
@@ -58,6 +58,9 @@ SELF_INPUT_DOMAIN=''
 SELF_STARTED=0
 SELF_OPERATION_LOCKED=0
 SELF_POLICY='/usr/sbin/policy-rc.d'
+APT_HISTORY='/var/log/apt/history.log'
+APT_ARCHIVES='/var/cache/apt/archives'
+TRACKED_PACKAGES=''
 VLESS_APT_INDEX_READY=0
 VLESS_APT_INDEX_AT=0
 SNI_CANDIDATES=(
@@ -169,6 +172,241 @@ confirm() {
     done
 }
 
+# 软件包记录：本脚本每次 apt 安装前后做快照，只记录本次新装的软件包和下载的安装包缓存；
+# 卸载（或安装失败回滚）时据此恢复到安装前的软件包状态。
+# 记录为纯文本（installed/requested/deb 名称、www_created、www_html_created），不依赖 jq：
+# 首次安装时 jq 可能正是被安装的软件包之一，卸载时也可能被移除。
+PACKAGE_RECORD_HEADER='vless-reality-packages-v1'
+installed_packages() {
+    dpkg-query -W -f='${Package}\t${db:Status-Status}\n' 2>/dev/null | awk -F '\t' '$2 == "installed" {print $1}' | LC_ALL=C sort -u
+}
+cached_debs() { find "$APT_ARCHIVES" -maxdepth 1 -type f -name '*.deb' -printf '%f\n' 2>/dev/null | LC_ALL=C sort -u; }
+package_snapshot() {
+    local packages
+    packages="$(installed_packages)" || return 1
+    [[ -e /var/www || -L /var/www ]] || printf 'no_www\n'
+    [[ -e /var/www/html || -L /var/www/html ]] || printf 'no_html\n'
+    [[ -z "$packages" ]] || awk '{print "pkg " $0}' <<< "$packages"
+    cached_debs | sed 's/^/deb /'
+}
+package_field() { sed -n "s/^$1 //p" <<< "$2" | LC_ALL=C sort -u; }
+package_record_clean() {
+    # 空记录（本次无需安装任何软件包）是正常情况，不能让 grep 的“无匹配”变成失败。
+    { grep -xE '(installed|requested) [a-z0-9][a-z0-9.+-]+|deb [A-Za-z0-9.+~%_-]+[.]deb|www_created|www_html_created' || true; } | LC_ALL=C sort -u
+}
+package_record_file() { printf '%s/.vless-reality-packages' "$CONFIG_DIR"; }
+# 节点目录建立后立即落盘；之后的命令（升级、改地址）新装的工具也追加进去。
+package_record_save() {
+    local file tmp record=''
+    [[ -d "$CONFIG_DIR" && ! -L "$CONFIG_DIR" ]] || return 0
+    [[ -f "$MARKER" ]] || (( INSTALL_STARTED )) || return 0
+    file="$(package_record_file)"
+    if [[ -f "$file" && ! -L "$file" && "$(head -n 1 -- "$file")" == "$PACKAGE_RECORD_HEADER" ]]; then record="$(tail -n +2 -- "$file")"; fi
+    tmp="$(mktemp "$CONFIG_DIR/.packages.XXXXXX")" || return 1
+    if { printf '%s\n' "$PACKAGE_RECORD_HEADER"; printf '%s\n%s\n' "$record" "$TRACKED_PACKAGES" | package_record_clean; } > "$tmp" \
+        && chmod 600 "$tmp" && mv -f -- "$tmp" "$file"; then
+        return 0
+    fi
+    rm -f -- "$tmp"; return 1
+}
+package_track() {
+    local before="$1" after added new requested
+    shift
+    after="$(package_snapshot)" || return 1
+    new="$(LC_ALL=C comm -13 <(package_field pkg "$before") <(package_field pkg "$after"))"
+    added="$(
+        [[ -z "$new" ]] || awk '{print "installed " $0}' <<< "$new"
+        for requested in "$@"; do
+            if grep -qxF -- "$requested" <<< "$new"; then printf 'requested %s\n' "$requested"; fi
+        done
+        LC_ALL=C comm -13 <(package_field deb "$before") <(package_field deb "$after") | sed 's/^/deb /'
+        if grep -qx no_www <<< "$before" && ! grep -qx no_www <<< "$after"; then printf 'www_created\n'; fi
+        if grep -qx no_html <<< "$before" && ! grep -qx no_html <<< "$after"; then printf 'www_html_created\n'; fi
+    )"
+    TRACKED_PACKAGES="$(printf '%s\n%s\n' "$TRACKED_PACKAGES" "$added" | package_record_clean)"
+    package_record_save
+}
+# 安装依赖并记录；快照在调用方进程中生成，便于 apt 在子 shell 中运行（如自有域名的 policy-rc.d 保护）。
+apt_install_tracked() {
+    local snapshot rc=0
+    snapshot="$(package_snapshot)" || return 1
+    { apt_update_once && apt-get install -y "$@"; } || rc=1
+    package_track "$snapshot" "$@" || warn '警告：无法保存软件包安装记录；卸载时将保留这些软件包。' >&2
+    return "$rc"
+}
+history_time() { if (( $1 > 0 )); then date -d "@$1" '+%F  %T'; fi; }
+# 2.7.0 及更早版本没有软件包记录：从 apt 历史中找出本脚本在安装期间执行的依赖安装事务。
+# 只认本脚本固定生成的命令行（apt-get install -y + 固定顺序的固定包名），并限定在安装时间附近。
+packages_from_history() {
+    local node_at=0 self_at=0 file files=() rows name version deb
+    node_at="$(stat -c %W -- "$CONFIG_DIR" 2>/dev/null)" || node_at=0
+    [[ "$node_at" =~ ^[1-9][0-9]*$ ]] || node_at=0
+    if self_exists; then self_at="$(stat -c %Y -- "$SELF_DIR/.owned" 2>/dev/null)" || self_at=0; fi
+    [[ "$self_at" =~ ^[1-9][0-9]*$ ]] || self_at=0
+    (( node_at || self_at )) || return 1
+    for file in "$APT_HISTORY" "$APT_HISTORY".1.gz; do
+        if [[ -f "$file" && ! -L "$file" ]]; then files+=("$file"); fi
+    done
+    (( ${#files[@]} )) || return 1
+    rows="$(zcat -f -- "${files[@]}" | awk \
+        -v node_from="$(history_time $((node_at ? node_at - 3600 : 0)))" -v node_to="$(history_time $((node_at ? node_at + 600 : 0)))" \
+        -v self_from="$(history_time $((self_at ? self_at - 3600 : 0)))" -v self_to="$(history_time $((self_at ? self_at + 3600 : 0)))" '
+        function ordered(command, allowed,   words, names, count, total, i, j) {
+            count = split(command, words, " "); total = split(allowed, names, " ")
+            if (count < 4 || words[1] != "apt-get" || words[2] != "install" || words[3] != "-y") return 0
+            j = 1
+            for (i = 4; i <= count; i++) {
+                while (j <= total && names[j] != words[i]) j++
+                if (j > total) return 0
+                j++
+            }
+            return 1
+        }
+        function within(from, to) { return from != "" && start >= from && start <= to }
+        /^Start-Date: / { start = substr($0, 13); command = ""; installed = "" }
+        /^Commandline: / { command = substr($0, 14) }
+        /^Install: / { installed = substr($0, 10) }
+        /^End-Date: / {
+            if (installed == "") next
+            if (!((within(node_from, node_to) && (ordered(command, "curl jq unzip openssl iproute2 procps ca-certificates") || ordered(command, "dnsutils"))) \
+                || (within(self_from, self_to) && ordered(command, "dnsutils nginx certbot python3-cryptography python3-certbot-dns-cloudflare")))) next
+            count = split(installed, entries, /\), /)
+            for (i = 1; i <= count; i++) {
+                name = entries[i]; sub(/[ :].*/, "", name)
+                version = entries[i]; sub(/^[^(]*\(/, "", version); sub(/[,)].*/, "", version)
+                print "installed " name " " version
+                if (entries[i] !~ /, automatic\)?$/) print "requested " name
+                if (name == "nginx") { print "www_created"; print "www_html_created" }
+            }
+        }')" || return 1
+    [[ -n "$rows" ]] || return 1
+    {
+        while read -r kind name version; do
+            if [[ "$kind" != installed ]]; then printf '%s%s\n' "$kind" "${name:+ $name}"; continue; fi
+            printf 'installed %s\n' "$name"
+            for deb in "$APT_ARCHIVES/${name}_${version//:/%3a}_"*.deb; do
+                if [[ -f "$deb" ]]; then printf 'deb %s\n' "${deb##*/}"; fi
+            done
+        done <<< "$rows"
+    } | package_record_clean
+}
+# 卸载前读取软件包记录：新版本读取节点目录中的记录，旧版本从 apt 历史恢复。
+load_package_record() {
+    local file
+    file="$(package_record_file)"
+    if [[ -f "$file" && ! -L "$file" && "$(head -n 1 -- "$file")" == "$PACKAGE_RECORD_HEADER" ]]; then
+        tail -n +2 -- "$file" | package_record_clean
+    else
+        packages_from_history 2>/dev/null || true
+    fi
+}
+package_removal_notice() {
+    local requested count
+    requested="$(package_field requested "$1" | tr '\n' ' ')"
+    count="$(package_field installed "$1" | grep -c . || true)"
+    (( count > 0 )) || return 0
+    say "将同时卸载本脚本安装的软件包：${requested:-（依赖包）}（共 $count 个，含自动安装的依赖；仍被其他软件使用的会保留）"
+}
+package_removals() {
+    LC_ALL=C apt-get -s "$@" 2>/dev/null | awk '$1 == "Purg" || $1 == "Remv" {sub(/:.*/, "", $2); print $2}' | LC_ALL=C sort -u
+}
+package_conffiles_changed() {
+    local path sum _flag
+    while read -r path sum _flag; do
+        [[ "$path" == /* && "$sum" =~ ^[0-9a-f]{32}$ && -f "$path" ]] || continue
+        [[ "$(md5sum < "$path")" == "$sum  -" ]] || return 0
+    done < <(dpkg-query -W -f='${Conffiles}\n' "$1" 2>/dev/null)
+    return 1
+}
+# Nginx 仍有其他站点时视为在用；仅剩软件包自带的默认站点不算。
+nginx_in_use() {
+    local entry
+    for entry in /etc/nginx/conf.d/*.conf /etc/nginx/sites-enabled/*; do
+        [[ -e "$entry" || -L "$entry" ]] || continue
+        [[ "$entry" == /etc/nginx/sites-enabled/default && "$(readlink -- "$entry")" == */sites-available/default ]] || return 0
+    done
+    return 1
+}
+remove_recorded_packages() (
+    local record ours current debs=() requested=() stock_index=false nginx_busy=false certs_busy=false
+    local accepted=() kept=() removed=() candidates=() package phase log
+    record="$(printf '%s\n' "$1" | package_record_clean)" || record=''
+    ours="$(package_field installed "$record")"
+    [[ -n "$ours" ]] || return 0
+    command -v apt-get >/dev/null 2>&1 && command -v dpkg-query >/dev/null 2>&1 || return 0
+    mapfile -t requested < <(package_field requested "$record")
+    mapfile -t debs < <(package_field deb "$record")
+    current="$(LC_ALL=C comm -12 <(printf '%s\n' "$ours") <(installed_packages))" || current=''
+    if nginx_in_use; then nginx_busy=true; fi
+    if [[ -n "$(find /etc/letsencrypt/renewal /etc/letsencrypt/live /etc/letsencrypt/accounts -mindepth 1 -print -quit 2>/dev/null)" ]]; then
+        certs_busy=true
+    fi
+    if cmp -s /var/www/html/index.nginx-debian.html /usr/share/nginx/html/index.html 2>/dev/null; then stock_index=true; fi
+    eligible() {
+        [[ ! "$1" =~ ^(apt|dpkg|systemd|libc6)$ ]] || return 1
+        [[ "$(dpkg-query -W -f='${Essential}' "$1" 2>/dev/null)" != yes ]] || return 1
+        if [[ "$nginx_busy" == true && "$1" =~ ^(nginx|nginx-.+|libnginx-mod-.+)$ ]]; then return 1; fi
+        if [[ "$certs_busy" == true && "$1" =~ ^(certbot|python3-certbot.*)$ ]]; then return 1; fi
+        ! package_conffiles_changed "$1"
+    }
+    # 模拟卸载：会连带删除记录之外或在用的软件包时，保留该包。
+    safe() {
+        local removals removal
+        removals="$(package_removals purge "$@")" || return 1
+        [[ -n "$removals" ]] || return 1
+        while IFS= read -r removal; do
+            grep -qxF -- "$removal" <<< "$ours" && eligible "$removal" || return 1
+        done <<< "$removals"
+    }
+    for phase in requested dependencies; do
+        accepted=()
+        if [[ "$phase" == requested ]]; then
+            mapfile -t candidates < <(printf '%s\n' "${requested[@]}" | LC_ALL=C sort -u | LC_ALL=C comm -12 - <(printf '%s\n' "$current"))
+        else
+            mapfile -t candidates < <(LC_ALL=C comm -12 <(package_removals autoremove --purge) <(printf '%s\n' "$ours"))
+        fi
+        [[ -n "${candidates[*]}" ]] || continue
+        if safe "${candidates[@]}"; then
+            accepted=("${candidates[@]}")
+        else
+            for package in "${candidates[@]}"; do
+                if eligible "$package" && safe "$package"; then accepted+=("$package"); else kept+=("$package"); fi
+            done
+            if (( ${#accepted[@]} )) && ! safe "${accepted[@]}"; then kept+=("${accepted[@]}"); accepted=(); fi
+        fi
+        (( ${#accepted[@]} )) || continue
+        say "正在卸载本脚本安装的软件包：${accepted[*]}"
+        log="$(mktemp /tmp/vless-reality-apt.XXXXXX)" || return 0
+        if ! DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 purge -y "${accepted[@]}" > "$log" 2>&1; then
+            tail -n 5 "$log" >&2; rm -f -- "$log"
+            warn "软件包卸载失败，已保留；可稍后手动执行：apt-get purge ${accepted[*]}" >&2
+            return 0
+        fi
+        rm -f -- "$log"
+        removed+=("${accepted[@]}")
+    done
+    # 安装时下载的 .deb 缓存：仅删除对应软件包已卸载的那些。
+    for package in "${debs[@]}"; do
+        [[ -n "$package" ]] || continue
+        printf '%s\n' "${removed[@]}" | grep -qxF -- "${package%%_*}" || continue
+        if [[ -f "${APT_ARCHIVES:?}/${package:?}" && ! -L "${APT_ARCHIVES:?}/${package:?}" ]]; then rm -f -- "${APT_ARCHIVES:?}/${package:?}"; fi
+    done
+    # Nginx 包生成的默认网页和目录：网页未被改动、目录为安装时新建且已为空时才删除。
+    if ! dpkg-query -W -f='${db:Status-Status}' nginx-common 2>/dev/null | grep -qx installed; then
+        if grep -qx www_html_created <<< "$record"; then
+            if [[ "$stock_index" == true && -f /var/www/html/index.nginx-debian.html && ! -L /var/www/html/index.nginx-debian.html ]]; then
+                rm -f -- /var/www/html/index.nginx-debian.html
+            fi
+            rmdir -- /var/www/html 2>/dev/null || true
+        fi
+    fi
+    if grep -qx www_created <<< "$record"; then rmdir -- /var/www 2>/dev/null || true; fi
+    if (( ${#removed[@]} )); then ok "已卸载本脚本安装的 ${#removed[@]} 个软件包，软件包状态已恢复到安装前。"; fi
+    if (( ${#kept[@]} )); then
+        warn "以下软件包仍被其他程序、站点、证书使用或配置已被修改，已保留：$(printf '%s\n' "${kept[@]}" | LC_ALL=C sort -u | tr '\n' ' ')" >&2
+    fi
+    return 0
+)
 apt_update_once() {
     # 仅复用当前执行链 5 分钟内成功刷新的索引；长时间等待用户输入后重新刷新。
     if (( VLESS_APT_INDEX_READY == 0 || SECONDS < VLESS_APT_INDEX_AT || SECONDS - VLESS_APT_INDEX_AT >= 300 )); then
@@ -193,8 +431,7 @@ ensure_dependencies() {
     fi
     if (( ${#packages[@]} )); then
         say "安装缺失的基础工具：${packages[*]}"
-        apt_update_once || fail '更新软件包索引失败。'
-        apt-get install -y "${packages[@]}"
+        apt_install_tracked "${packages[@]}" || fail '安装基础工具失败。'
     fi
     for command_name in curl jq unzip openssl ss awk sed sort tr date systemctl sysctl sha256sum getent install timeout dpkg; do
         need_command "$command_name"
@@ -747,7 +984,7 @@ clean_config_residue() (
             rmdir -- "$backup" || return 1
         fi
     done
-    for entry in "$CONFIG_DIR"/.config.json.?????? "$CONFIG_DIR"/.private.??????; do
+    for entry in "$CONFIG_DIR"/.config.json.?????? "$CONFIG_DIR"/.private.?????? "$CONFIG_DIR"/.packages.??????; do
         [[ -f "$entry" && ! -L "$entry" ]] || continue
         [[ "$(stat -c %u -- "$entry")" == "$EUID" ]] || { warn "临时配置不属于当前用户，已保留：$entry" >&2; continue; }
         rm -f -- "$entry" || return 1
@@ -797,7 +1034,7 @@ clean_checker_stage() (
 clean_runtime_residue() (
     local entry owner dir file
     shopt -s nullglob
-    for entry in "${LINK_FILE}".?????? "${XRAY_BIN%/*}"/.xray-update.?????? "${MANAGER%/*}"/.vless-reality-setup.??????; do
+    for entry in "${LINK_FILE}".?????? "${XRAY_BIN%/*}"/.xray-update.?????? "${MANAGER%/*}"/.vless-reality-setup.?????? /tmp/vless-reality-apt.??????; do
         [[ -f "$entry" && ! -L "$entry" ]] || continue
         owner="$(stat -c %u -- "$entry")" || return 1
         if [[ "$owner" != "$EUID" ]]; then
@@ -860,6 +1097,8 @@ finish_install() {
         fi
     fi
     [[ -z "$TEMP_DIR" ]] || rm -rf -- "$TEMP_DIR"
+    # 安装未完成（失败或取消）：同时撤销本次新装的依赖软件包，系统恢复到运行前状态。
+    if (( INSTALL_COMMITTED == 0 && cleanup_ok )); then remove_recorded_packages "$TRACKED_PACKAGES" || true; fi
     return "$result"
 }
 
@@ -949,6 +1188,8 @@ EOF
 
 install_node() {
     need_root
+    # 从第一步起登记回滚：依赖安装后若失败或取消，也会撤销本次新装的软件包。
+    trap finish_install EXIT
     [[ $# -le 6 ]] || fail "用法：$(cmd_name) install [端口] [伪装域名] [节点名称] [TFO:on|off] [VLESS加密:on|off] [模式:native|xorpub|random]"
     [[ -r /etc/os-release ]] || fail '无法识别系统。'
     # shellcheck source=/dev/null
@@ -1073,6 +1314,7 @@ install_node() {
         useradd --system --gid xray --home-dir /nonexistent --shell /usr/sbin/nologin xray
     fi
     install -d -o root -g xray -m 750 "$CONFIG_DIR"
+    package_record_save || fail '无法保存软件包安装记录。'
     local uuid key_lines private_key
     uuid="$($XRAY_BIN uuid)"
     mapfile -t key_lines < <(generate_reality_keys)
@@ -2182,6 +2424,9 @@ uninstall_node() {
             && ! tfo_sysctl_is_ours && ! checker_marker_is_ours && [[ ! -e "$SELF_DIR" ]]; then
             fail '没有发现本脚本的残留文件。'
         fi
+        local package_record
+        package_record="$(load_package_record)"
+        package_removal_notice "$package_record"
         confirm '节点记录已不存在，清理本脚本的残留入口、网站/证书和 TFO 设置？[y/N]：' \
             || { say '已取消清理。'; return 0; }
         checker_cleanup_preflight || fail 'RealityChecker 程序已改变，未继续清理。'
@@ -2192,9 +2437,14 @@ uninstall_node() {
         if shortcut_is_ours; then rm -f -- "$SHORTCUT" || fail '删除快捷命令失败。'; fi
         if [[ -f "$MANAGER" ]]; then rm -f -- "$MANAGER" || fail '删除管理脚本失败。'; fi
         ok '本脚本的残留文件已清理。'
+        remove_recorded_packages "$package_record"
         return 0
     fi
     [[ -f "$MARKER" && ! -L "$MARKER" ]] || fail '安装记录异常，已停止以保护现有服务。'
+    # 在删除节点目录之前读取软件包记录（旧版本需要按节点目录创建时间查找 apt 历史）。
+    local package_record
+    package_record="$(load_package_record)"
+    package_removal_notice "$package_record"
     confirm '确定卸载节点并清理本脚本创建的全部文件？[y/N]：' || { say '已取消卸载。'; return 0; }
     checker_cleanup_preflight || fail 'RealityChecker 程序已改变，未继续卸载。'
     if [[ -e "$SERVICE" ]]; then
@@ -2235,11 +2485,14 @@ uninstall_node() {
         || systemctl is-active --quiet xray; then
         fail '卸载后仍发现 xray 服务或专用账号，请手动检查。'
     fi
+    rm -f -- "$(package_record_file)" || fail '删除软件包记录失败。'
     rm -f -- "$MARKER" || fail '删除安装记录失败。'
     if ! rmdir -- "$CONFIG_DIR" 2>/dev/null; then
         warn "$CONFIG_DIR 中还有其他文件，已保留该目录及其中内容。"
     fi
-    ok '节点和本脚本创建的文件已清理。云安全组规则、客户端节点、基础工具和系统日志未改动。'
+    ok '节点和本脚本创建的文件已清理。云安全组规则、客户端节点和系统日志未改动。'
+    # 最后卸载本脚本安装的软件包（可能包括 jq/curl 等本脚本自身使用的工具）。
+    remove_recorded_packages "$package_record"
 }
 
 # 自有域名模式：全部逻辑内嵌，保持单文件下载部署。
@@ -2297,7 +2550,7 @@ ensure_dns_tool() {
     if ! command -v dig >/dev/null 2>&1; then
         need_command apt-get
         say '安装域名校验工具 dnsutils…'
-        if ! apt_update_once || ! apt-get install -y dnsutils; then fail 'DNS 校验工具安装失败，未修改地址设置。'; fi
+        apt_install_tracked dnsutils || fail 'DNS 校验工具安装失败，未修改地址设置。'
     fi
     need_command dig
 }
@@ -2412,6 +2665,8 @@ self_extra_dependencies() {
     if [[ "$SELF_METHOD" == cloudflare ]] && ! dpkg-query -W -f='${Status}' python3-certbot-dns-cloudflare 2>/dev/null | grep -q 'install ok installed'; then
         packages+=(python3-certbot-dns-cloudflare)
     fi
+    local snapshot rc=0
+    snapshot="$(package_snapshot)" || return 1
     if (( ${#packages[@]} )); then
         # 防止新安装的 Nginx 在写入安全配置前自动暴露默认 80 站点。
         (
@@ -2426,8 +2681,11 @@ self_extra_dependencies() {
             fi
             trap 'if (( created )); then if self_file_owned "$policy"; then rm -f -- "$policy"; else warn "安装保护文件已被修改，保留：$policy" >&2; fi; fi' EXIT
             apt_update_once && apt-get install -y "${packages[@]}"
-        ) || return 1
+        ) || rc=1
     fi
+    # 安装失败也要记录，回滚时才能移除已装上的部分软件包。
+    package_track "$snapshot" "${packages[@]}" || warn '警告：无法保存软件包安装记录；卸载时将保留这些软件包。' >&2
+    (( rc == 0 )) || return 1
     for command_name in dig nginx certbot flock; do need_command "$command_name"; done
 }
 self_preflight() {
@@ -3161,6 +3419,7 @@ self_prepare() {
 }
 install_self() (
     need_root
+    trap finish_install EXIT
     [[ $- != *x* ]] || fail '包含 DNS 凭据的安装禁止使用 bash -x。'
     [[ $# -le 7 ]] || fail '用法：install-self [域名] [cloudflare|http] [邮箱] [名称] [TFO:on|off] [加密:on|off] [模式]'
     [[ $# -lt 7 || "${6:-off}" == on ]] || fail '指定加密模式时须同时开启 VLESS Encryption。'
