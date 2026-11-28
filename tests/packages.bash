@@ -122,7 +122,8 @@ for package in jq libjq1 libonig5 nginx nginx-common dnsutils bind9-dnsutils pyt
     ! is_installed "$package" || { echo "应删除 $package"; printf '%s\n' "$output"; exit 1; }
 done
 is_installed libssl3 && is_installed python3 && is_installed iproute2 && is_installed libbpf1 || exit 1
-[[ "$output" == *'certbot'*'已保留'* || "$output" == *'已保留'*'certbot'* ]]
+# 报告按实际剩余：被用户软件依赖而保留的依赖包（liblmdb0 不是候选）也要列出，且不能声称已恢复到安装前。
+[[ "$output" == *'已保留'*'certbot'* && "$output" == *'已保留'*'liblmdb0'* && "$output" != *'恢复到安装前'* ]]
 # 缓存：只删已卸载软件包的 .deb；保留仍安装的包和安装前就有的缓存。
 [[ ! -e "$APT_ARCHIVES/jq_1.0_amd64.deb" && ! -e "$APT_ARCHIVES/nginx_1.0_amd64.deb" ]]
 [[ -e "$APT_ARCHIVES/certbot_1.0_amd64.deb" && -e "$APT_ARCHIVES/liblmdb0_1.0_amd64.deb" && -e "$APT_ARCHIVES/python3_3.11_amd64.deb" ]]

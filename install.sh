@@ -365,7 +365,7 @@ nginx_in_use() {
 }
 remove_recorded_packages() (
     local record ours current debs=() requested=() stock_index=false nginx_busy=false certs_busy=false
-    local accepted=() kept=() removed=() candidates=() package phase log
+    local accepted=() removed=() candidates=() package phase log
     record="$(printf '%s\n' "$1" | package_record_clean)" || record=''
     ours="$(package_field installed "$record")"
     [[ -n "$ours" ]] || return 0
@@ -406,9 +406,9 @@ remove_recorded_packages() (
             accepted=("${candidates[@]}")
         else
             for package in "${candidates[@]}"; do
-                if eligible "$package" && safe "$package"; then accepted+=("$package"); else kept+=("$package"); fi
+                if eligible "$package" && safe "$package"; then accepted+=("$package"); fi
             done
-            if (( ${#accepted[@]} )) && ! safe "${accepted[@]}"; then kept+=("${accepted[@]}"); accepted=(); fi
+            if (( ${#accepted[@]} )) && ! safe "${accepted[@]}"; then accepted=(); fi
         fi
         (( ${#accepted[@]} )) || continue
         say "正在卸载本脚本安装的软件包：${accepted[*]}"
@@ -437,9 +437,16 @@ remove_recorded_packages() (
         fi
     fi
     if grep -qx www_created <<< "$record"; then rmdir -- /var/www 2>/dev/null || true; fi
-    if (( ${#removed[@]} )); then ok "已卸载本脚本安装的 ${#removed[@]} 个软件包，软件包状态已恢复到安装前。"; fi
-    if (( ${#kept[@]} )); then
-        warn "以下软件包仍被其他程序、站点、证书使用或配置已被修改，已保留：$(printf '%s\n' "${kept[@]}" | LC_ALL=C sort -u | tr '\n' ' ')" >&2
+    # 按卸载后的实际状态报告：记录中仍安装的包（包括未成为候选、被其他软件依赖的依赖包）逐个列出。
+    local remaining
+    remaining="$(LC_ALL=C comm -12 <(printf '%s\n' "$ours") <(installed_packages) | tr '\n' ' ')" || remaining=''
+    remaining="${remaining% }"
+    if [[ -z "$remaining" ]]; then
+        if (( ${#removed[@]} )); then ok "已卸载本脚本安装的 ${#removed[@]} 个软件包，软件包状态已恢复到安装前。"; fi
+    else
+        if (( ${#removed[@]} )); then ok "已卸载本脚本安装的 ${#removed[@]} 个软件包。"; fi
+        warn "以下本脚本安装的软件包仍被其他软件依赖、站点或证书使用，或配置已被修改，已保留：$remaining" >&2
+        say "可用 apt-cache rdepends --installed <包名> 查看依赖它的软件。" >&2
     fi
     return 0
 )
