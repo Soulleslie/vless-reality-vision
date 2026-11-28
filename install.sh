@@ -6,7 +6,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION='2.7.3'
+SCRIPT_VERSION='2.7.4'
 SCRIPT_PATH="${BASH_SOURCE[0]}"
 XRAY_API='https://api.github.com/repos/XTLS/Xray-core/releases'
 XRAY_BIN='/usr/local/bin/xray'
@@ -61,6 +61,8 @@ SELF_POLICY='/usr/sbin/policy-rc.d'
 APT_HISTORY='/var/log/apt/history.log'
 APT_ARCHIVES='/var/cache/apt/archives'
 TRACKED_PACKAGES=''
+NEW_PORT=''
+NEW_SNI=''
 VLESS_APT_INDEX_READY=0
 VLESS_APT_INDEX_AT=0
 SNI_CANDIDATES=(
@@ -2008,21 +2010,50 @@ vlessenc_node() {
     fi
 }
 
-change_port() {
-    need_root
-    self_operation_lock
-    [[ $# -le 1 ]] || fail "用法：$(cmd_name) port [新端口]"
-    load_metadata
+# 端口与伪装域名的输入解析和校验：前台命令（预检）与后台任务（提交前复核）共用。
+# 参数为空时交互读取；结果写入 NEW_PORT / NEW_SNI。
+read_new_port() {
+    local raw="${1:-}"
     [[ "$NODE_MODE" != self ]] || fail '自有域名模式固定使用 TCP 443；端口修改只适用于普通模式。'
-    local raw="${1:-}" old_port="$PORT"
     if [[ -z "$raw" ]]; then
         [[ -t 0 ]] || fail '非交互运行时请指定新端口。'
         read -r -p "当前端口 $PORT，请输入新端口：" raw || fail '已取消输入。'
     fi
     valid_port "$raw" || fail '端口必须是 1–65535 的数字。'
-    PORT="$((10#$raw))"
-    (( PORT != old_port )) || fail '新端口与当前端口相同。'
-    port_free "$PORT" || fail "本机 TCP $PORT 已被占用。"
+    NEW_PORT="$((10#$raw))"
+    (( NEW_PORT != PORT )) || fail '新端口与当前端口相同。'
+    port_free "$NEW_PORT" || fail "本机 TCP $NEW_PORT 已被占用。"
+}
+# 返回 1 表示自动优选结果与当前域名相同，无需修改（已提示）。
+read_new_sni() {
+    local new="${1:-}" old_sni="$SNI"
+    if [[ -z "$new" ]]; then
+        [[ -t 0 ]] || fail '非交互运行时请指定新伪装域名。'
+        read -r -p "当前 SNI $SNI，请输入新域名（回车自动优选）：" new || fail '已取消输入。'
+        new="${new:-auto}"
+    fi
+    new="${new,,}"
+    if [[ "$new" == auto ]]; then
+        select_fastest_sni || fail '候选域名均不可用，请手动指定伪装域名。'
+        new="$SNI"
+        SNI="$old_sni"
+        if [[ "$new" == "$SNI" ]]; then ok "当前域名 $SNI 已是本次测试的最优选项，无需修改。"; return 1; fi
+    else
+        valid_host "$new" || fail '伪装域名格式不正确。'
+        [[ "$new" != "$SNI" ]] || fail '新域名与当前域名相同。'
+        target_tls_ok "$new" || fail "$new:443 未通过 TLS 1.3 与证书校验。"
+    fi
+    NEW_SNI="$new"
+}
+
+change_port() {
+    need_root
+    self_operation_lock
+    [[ $# -le 1 ]] || fail "用法：$(cmd_name) port [新端口]"
+    load_metadata
+    local old_port="$PORT"
+    read_new_port "${1:-}"
+    PORT="$NEW_PORT"
     node_change "$old_port" "端口已改为 TCP $PORT；请放行新端口，确认可用后再关闭旧端口 $old_port。" edit_port_config
 }
 edit_port_config() {
@@ -2036,30 +2067,9 @@ change_sni() {
     if [[ "$NODE_MODE" == self ]]; then change_self_domain "$@"; return; fi
     self_operation_lock
     load_metadata
-    local new="${1:-}" old_port="$PORT" old_sni="$SNI" auto_sni=0
-    if [[ -z "$new" ]]; then
-        [[ -t 0 ]] || fail '非交互运行时请指定新伪装域名。'
-        read -r -p "当前 SNI $SNI，请输入新域名（回车自动优选）：" new || fail '已取消输入。'
-        new="${new:-auto}"
-    fi
-    new="${new,,}"
-    if [[ "$new" == auto ]]; then
-        auto_sni=1
-        select_fastest_sni || fail '候选域名均不可用，请手动指定伪装域名。'
-        new="$SNI"
-        SNI="$old_sni"
-    else
-        valid_host "$new" || fail '伪装域名格式不正确。'
-    fi
-    if [[ "$new" == "$SNI" ]]; then
-        if (( auto_sni )); then ok "当前域名 $SNI 已是本次测试的最优选项，无需修改。"; return 0; fi
-        fail '新域名与当前域名相同。'
-    fi
-    if (( ! auto_sni )); then
-        target_tls_ok "$new" || fail "$new:443 未通过 TLS 1.3 与证书校验。"
-    fi
-    SNI="$new"
-    node_change "$old_port" "REALITY 伪装域名已改为 $SNI。" edit_sni_config
+    read_new_sni "${1:-}" || return 0
+    SNI="$NEW_SNI"
+    node_change "$PORT" "REALITY 伪装域名已改为 $SNI。" edit_sni_config
 }
 edit_sni_config() {
     edit_config --arg sni "$SNI" \
@@ -2104,16 +2114,9 @@ port_node() {
     need_root
     [[ $# -le 1 ]] || fail "用法：$(cmd_name) port [新端口]"
     load_metadata
-    [[ "$NODE_MODE" != self ]] || fail '自有域名模式固定使用 TCP 443；端口修改只适用于普通模式。'
-    local raw="${1:-}" port old_port="$PORT" unit=vless-reality-port
-    if [[ -z "$raw" ]]; then
-        [[ -t 0 ]] || fail '非交互运行时请指定新端口。'
-        read -r -p "当前端口 $PORT，请输入新端口：" raw || fail '已取消输入。'
-    fi
-    valid_port "$raw" || fail '端口必须是 1–65535 的数字。'
-    port="$((10#$raw))"
-    (( port != old_port )) || fail '新端口与当前端口相同。'
-    port_free "$port" || fail "本机 TCP $port 已被占用。"
+    local port old_port="$PORT" unit=vless-reality-port
+    read_new_port "${1:-}"
+    port="$NEW_PORT"
     run_node_job "$unit" "$NODE_JOB_NOTE" __port-apply "$port" || node_job_failed "$unit" "$?"
     load_metadata
     [[ "$PORT" == "$port" ]] || fail "后台任务已结束，但端口不是 TCP $port；请查看 journalctl -u $unit。"
@@ -2125,24 +2128,10 @@ sni_node() {
     [[ $# -le 1 ]] || fail "用法：$(cmd_name) sni [新域名|auto]"
     load_metadata
     if [[ "$NODE_MODE" == self ]]; then change_self_domain "$@"; return; fi
-    local new="${1:-}" old_sni="$SNI" unit=vless-reality-sni
-    if [[ -z "$new" ]]; then
-        [[ -t 0 ]] || fail '非交互运行时请指定新伪装域名。'
-        read -r -p "当前 SNI $SNI，请输入新域名（回车自动优选）：" new || fail '已取消输入。'
-        new="${new:-auto}"
-    fi
-    new="${new,,}"
+    local new unit=vless-reality-sni
     # 自动优选在前台测速并显示结果，后台任务只提交已选定的域名。
-    if [[ "$new" == auto ]]; then
-        select_fastest_sni || fail '候选域名均不可用，请手动指定伪装域名。'
-        new="$SNI"
-        SNI="$old_sni"
-        if [[ "$new" == "$SNI" ]]; then ok "当前域名 $SNI 已是本次测试的最优选项，无需修改。"; return 0; fi
-    else
-        valid_host "$new" || fail '伪装域名格式不正确。'
-        [[ "$new" != "$SNI" ]] || fail '新域名与当前域名相同。'
-        target_tls_ok "$new" || fail "$new:443 未通过 TLS 1.3 与证书校验。"
-    fi
+    read_new_sni "${1:-}" || return 0
+    new="$NEW_SNI"
     run_node_job "$unit" "$NODE_JOB_NOTE" __sni-apply "$new" || node_job_failed "$unit" "$?"
     load_metadata
     [[ "$SNI" == "$new" ]] || fail "后台任务已结束，但伪装域名不是 $new；请查看 journalctl -u $unit。"
