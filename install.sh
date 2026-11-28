@@ -6,7 +6,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION='2.7.2'
+SCRIPT_VERSION='2.7.3'
 SCRIPT_PATH="${BASH_SOURCE[0]}"
 XRAY_API='https://api.github.com/repos/XTLS/Xray-core/releases'
 XRAY_BIN='/usr/local/bin/xray'
@@ -331,7 +331,15 @@ cleanup_packages() {
     fi
     say '根据 apt 历史，以下软件包由本脚本安装，目前仍在系统中：'
     say "  $(tr '\n' ' ' <<< "$current")"
-    say '卸载前会逐个模拟：被其他软件依赖、Nginx 仍有其他站点、存在其他证书或配置被修改的软件包会保留。'
+    # 先模拟：全部都要保留时直接说明，不再询问。
+    local plan
+    plan="$(remove_recorded_packages "$record" plan 2>/dev/null)" || plan=''
+    if [[ -z "$plan" ]]; then
+        warn '这些软件包都仍被其他软件依赖、站点或证书使用，或配置已被修改，没有可以安全卸载的软件包，未做任何修改。'
+        say '可用 apt-cache rdepends --installed <包名> 查看依赖它的软件。'
+        return 0
+    fi
+    say "模拟通过，将卸载：$(tr '\n' ' ' <<< "$plan")及之后不再被需要的本脚本依赖；被其他软件依赖、Nginx 仍有其他站点、存在其他证书或配置被修改的软件包会保留。"
     warn '若其中有你之后自己也在使用的软件，请选择 N。'
     confirm '确定卸载这些软件包？[y/N]：' || { say '已取消，未做任何修改。'; return 0; }
     remove_recorded_packages "$record"
@@ -363,9 +371,11 @@ nginx_in_use() {
     done
     return 1
 }
+# 第二个参数为 plan 时只模拟：输出第一批可安全卸载的软件包后返回，不做任何修改。
+# 第一批为空时尚未卸载任何包，依赖批次按当前状态计算，因此“是否有可卸载的包”的判断是准确的。
 remove_recorded_packages() (
     local record ours current debs=() requested=() stock_index=false nginx_busy=false certs_busy=false
-    local accepted=() removed=() candidates=() package phase log
+    local accepted=() removed=() candidates=() package phase log mode="${2:-apply}"
     record="$(printf '%s\n' "$1" | package_record_clean)" || record=''
     ours="$(package_field installed "$record")"
     [[ -n "$ours" ]] || return 0
@@ -411,6 +421,7 @@ remove_recorded_packages() (
             if (( ${#accepted[@]} )) && ! safe "${accepted[@]}"; then accepted=(); fi
         fi
         (( ${#accepted[@]} )) || continue
+        if [[ "$mode" == plan ]]; then printf '%s\n' "${accepted[@]}"; return 0; fi
         say "正在卸载本脚本安装的软件包：${accepted[*]}"
         log="$(mktemp /tmp/vless-reality-apt.XXXXXX)" || return 0
         if ! DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 purge -y "${accepted[@]}" > "$log" 2>&1; then
@@ -421,6 +432,7 @@ remove_recorded_packages() (
         rm -f -- "$log"
         removed+=("${accepted[@]}")
     done
+    [[ "$mode" != plan ]] || return 0
     # 安装时下载的 .deb 缓存：仅删除对应软件包已卸载的那些。
     for package in "${debs[@]}"; do
         [[ -n "$package" ]] || continue

@@ -183,6 +183,8 @@ v2.7.1 卸载与安装回滚恢复到安装前的软件包状态：记录本脚�
 
 v2.7.2 新增 `cleanup-packages`：节点已被 v2.7.0 及更早版本卸载、只遗留软件包时，从完整 apt 历史（含轮转日志）识别本脚本安装且仍在的软件包，确认后安全卸载。历史识别改为按每个包最近一次安装判断，之后被用户用其他命令重新安装的包不再视为本脚本的。
 
+v2.7.3 `cleanup-packages` 在询问前先模拟：剩余软件包都仍被其他软件依赖或在用时直接说明并退出，不再要求确认；有可卸载的包时，确认提示列出模拟通过的软件包。卸载后按实际剩余列出保留的包，只有全部清除时才提示已恢复到安装前。
+
 ## 执行速度优化
 
 v2.2.2 的优化只调整内部调度。普通模式、自有域名、IP/域名切换、TFO、VLESS Encryption、证书续期和安全检查的功能保持不变：
@@ -428,7 +430,7 @@ v2.7.0 及更早版本安装的节点没有此记录。卸载时会从 `/var/log
 wget -O /root/vless-reality-setup.sh https://raw.githubusercontent.com/Soulleslie/vless-reality-vision/main/install.sh && bash /root/vless-reality-setup.sh cleanup-packages
 ```
 
-它在完整的 apt 历史中查找本脚本固定格式的安装命令，列出由本脚本安装且仍在系统中的软件包，确认后按上述同样的模拟与保护规则卸载，并清理 Nginx 默认网页、空目录和对应的 `.deb` 缓存。节点或自有域名目录仍存在时拒绝运行，请改用 `uninstall`。清理完成后可删除下载的脚本：`rm -f /root/vless-reality-setup.sh`。
+它在完整的 apt 历史中查找本脚本固定格式的安装命令，列出由本脚本安装且仍在系统中的软件包，并先模拟一遍：所有包都需要保留时直接说明，不再询问；否则列出模拟通过、将要卸载的包，确认后按上述同样的保护规则卸载，并清理 Nginx 默认网页、空目录和对应的 `.deb` 缓存。节点或自有域名目录仍存在时拒绝运行，请改用 `uninstall`。清理完成后可删除下载的脚本：`rm -f /root/vless-reality-setup.sh`。
 
 无法也不应回退的系统记录：apt 软件源索引（`apt-get update` 下载的列表缓存）、`/var/log/apt`、`dpkg.log` 与 systemd journal 中的历史日志。它们不影响系统行为，删除日志会破坏审计记录。
 
