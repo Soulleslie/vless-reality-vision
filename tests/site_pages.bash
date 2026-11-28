@@ -4,6 +4,7 @@ set -Eeuo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=/dev/null
 source <(sed '$d' "$ROOT/install.sh")
+APT_HISTORY=/nonexistent/vless-apt-history # 测试不得读取主机的 apt 历史。
 TEST_DIR="$(mktemp -d)"; trap 'rm -rf -- "$TEST_DIR"' EXIT
 fixture() {
     SELF_DIR="$TEST_DIR/$1/state"; SELF_WEB="$TEST_DIR/$1/www"

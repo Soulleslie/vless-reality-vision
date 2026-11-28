@@ -6,6 +6,7 @@ source_file="$ROOT/install.sh"
 if [[ "${1:-}" == --benchmark ]]; then source_file="${2:?请提供对照脚本路径}"; fi
 # shellcheck source=/dev/null
 source <(sed '$d' "$source_file")
+APT_HISTORY=/nonexistent/vless-apt-history # 测试不得读取主机的 apt 历史。
 TEST_DIR="$(mktemp -d)"; trap 'rm -rf -- "$TEST_DIR"' EXIT
 counter() (
     local kind="$1" delta="$2" active=0 peak=0 calls=0 counter_fd
@@ -90,6 +91,7 @@ if declare -F apt_update_once >/dev/null; then
     (
         # shellcheck source=/dev/null
         source <(sed '$d' "$source_file")
+        APT_HISTORY=/nonexistent/vless-apt-history # 测试不得读取主机的 apt 历史。
         apt_update_once
     )
     [[ "$(wc -l < "$TEST_DIR/apt.calls")" == 4 ]]

@@ -5,6 +5,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [[ "${1:-}" == --interactive-* ]]; then
     # shellcheck source=/dev/null
     source <(sed '$d' "$ROOT/install.sh")
+    APT_HISTORY=/nonexistent/vless-apt-history # 测试不得读取主机的 apt 历史。
     SCRIPT_PATH="$ROOT/install.sh"
     need_root() { :; }
     ensure_dependencies() { printf 'base-tools\n' >> "$VLESS_INPUT_TEST_LOG"; }
@@ -44,6 +45,7 @@ output="$(printf '%s\n' missing.example.test new.example.test wrong.example.test
 
 # shellcheck source=/dev/null
 source <(sed '$d' "$ROOT/install.sh")
+APT_HISTORY=/nonexistent/vless-apt-history # 测试不得读取主机的 apt 历史。
 need_root() { :; }
 # 显式命令参数继续支持无人值守，不额外读取 stdin；仍规范化域名大小写。
 output="$(

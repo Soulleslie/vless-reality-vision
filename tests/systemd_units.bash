@@ -3,6 +3,7 @@ set -Eeuo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=/dev/null
 source <(sed '$d' "$ROOT/install.sh")
+APT_HISTORY=/nonexistent/vless-apt-history # 测试不得读取主机的 apt 历史。
 if [[ $EUID != 0 ]] || ! command -v systemd-analyze >/dev/null; then printf '未验证：当前用户或工具不支持系统 unit 验证；请在测试容器中执行\n'; exit 0; fi
 TEST_DIR="$(mktemp -d)"; trap 'rm -rf "$TEST_DIR"' EXIT
 SELF_DIR="$TEST_DIR"; SELF_RENEW_SERVICE="$TEST_DIR/vless-reality-cert.service"; SELF_RENEW_TIMER="$TEST_DIR/vless-reality-cert.timer"

@@ -3,6 +3,7 @@ set -Eeuo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=/dev/null
 source <(sed '$d' "$ROOT/install.sh")
+APT_HISTORY=/nonexistent/vless-apt-history # 测试不得读取主机的 apt 历史。
 [[ $EUID == 0 && -f /.dockerenv ]] || exit 1
 TEST_DIR="$(mktemp -d)"; provider_pid=''; server_pid=''; origin_pid=''
 trap 'for pid in "$provider_pid" "$server_pid" "$origin_pid"; do [[ -z "$pid" ]] || kill "$pid" 2>/dev/null || true; done; nginx -s quit 2>/dev/null || true; rm -rf -- "$TEST_DIR"' EXIT

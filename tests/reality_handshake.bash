@@ -7,6 +7,7 @@ ENC_MODE="${2:-off}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=/dev/null
 source <(sed '$d' "$ROOT/install.sh")
+APT_HISTORY=/nonexistent/vless-apt-history # 测试不得读取主机的 apt 历史。
 XRAY_BIN="$XRAY_TEST_BIN"
 TEST_DIR="$(mktemp -d)"
 server_pid=''
