@@ -11,10 +11,13 @@ account_present=1
 group_present=1
 stop_fails=0
 failed_state=1
+agent_active=0
+agent_unit_path=''
 systemctl() {
     case "$1" in
         stop) (( stop_fails == 0 )) ;;
-        is-active) return 1 ;;
+        is-active) [[ "${@: -1}" == mmw-agent ]] && (( agent_active == 1 )) ;;
+        show) printf '%s\n' "$agent_unit_path" ;;
         is-failed) (( failed_state == 1 )) ;;
         reset-failed) failed_state=0 ;;
         is-enabled) return 0 ;;
@@ -201,4 +204,44 @@ printf '2' > "$KERNEL_STATE"
 printf '%s\n# original=0\n# applied=2\nnet.ipv4.tcp_fastopen = 2\n' "$TFO_TAG" > "$TFO_SYSCTL"
 uninstall_node >/dev/null
 [[ ! -e "$TFO_SYSCTL" && "$(kernel_tfo_value)" == 0 ]]
+
+# 接入面板 / 未接入面板两种情况。
+node_fixture() {
+    account_present=1; group_present=1
+    make_fixture; rm -f -- "$CONFIG_DIR/foreign-file"
+    printf '{"inbounds":[{"protocol":"vless","streamSettings":{"realitySettings":{"privateKey":"NODEKEY"}}}]}\n' > "$CONFIG"
+    # 面板 agent 留下的本节点配置副本（含相同私钥）与无关的其他文件。
+    printf '{"inbounds":[{"protocol":"vless","streamSettings":{"realitySettings":{"privateKey":"NODEKEY"}}}],"stats":{}}\n' > "$CONFIG_DIR/config.json.backup"
+    printf '{"privateKey":"OTHER"}\n' > "$CONFIG_DIR/other.json"
+    printf 'geo' > "$TEST_DIR/geoip.dat"; printf 'geo' > "$TEST_DIR/geosite.dat"
+}
+AGENT_BIN="$TEST_DIR/mmw-agent"; AGENT_LOG_DIR="$TEST_DIR/mmw-agent-log"
+# 情况一：已接入面板。默认（回车）退出，什么都不删。
+node_fixture; agent_active=1
+output="$(printf '\n' | uninstall_node 2>&1)"
+[[ "$output" == *'已接入其他 Xray 管理程序'*'mmw-agent'* && "$output" == *'已取消卸载'* ]] || { printf '%s\n' "$output"; exit 1; }
+[[ -f "$MARKER" && -f "$CONFIG" && -f "$SERVICE" && -f "$CONFIG_DIR/config.json.backup" ]]
+# 选择 2：只卸载节点、保留 agent。含本节点私钥的副本删除；无关文件和 agent 需要的 geo 数据保留。
+output="$(printf '2\n' | uninstall_node 2>&1)"
+[[ ! -e "$MARKER" && ! -e "$CONFIG" && ! -e "$SERVICE" && ! -e "$CONFIG_DIR/config.json.backup" ]] || { printf '%s\n' "$output"; exit 1; }
+[[ -f "$CONFIG_DIR/other.json" && -f "$TEST_DIR/geoip.dat" && -f "$TEST_DIR/geosite.dat" ]]
+[[ "$output" == *'本节点配置副本'* && "$output" == *'other.json'* && "$output" == *'仍在运行'* ]] || { printf '%s\n' "$output"; exit 1; }
+rm -f -- "$CONFIG_DIR/other.json"; rmdir -- "$CONFIG_DIR"
+# 情况二：未接入面板（agent 已停止但文件仍在）。确认后删除 geo 数据和 agent 残留；非标准位置的 unit 路径不删。
+node_fixture; agent_active=0
+printf 'agent' > "$AGENT_BIN"; mkdir -p "$AGENT_LOG_DIR"; printf 'log' > "$AGENT_LOG_DIR/mmw-agent.log"
+printf 'unit' > "$TEST_DIR/evil.service"; agent_unit_path="$TEST_DIR/evil.service"
+output="$(uninstall_node 2>&1)"
+[[ "$output" != *'已接入其他 Xray 管理程序'* ]] || { printf '%s\n' "$output"; exit 1; }
+[[ ! -e "$MARKER" && ! -e "$CONFIG_DIR/config.json.backup" && ! -e "$TEST_DIR/geoip.dat" && ! -e "$TEST_DIR/geosite.dat" ]] || { printf '%s\n' "$output"; exit 1; }
+[[ ! -e "$AGENT_BIN" && ! -e "$AGENT_LOG_DIR" && -f "$TEST_DIR/evil.service" && -f "$CONFIG_DIR/other.json" ]] || { printf '%s\n' "$output"; exit 1; }
+rm -f -- "$CONFIG_DIR/other.json" "$TEST_DIR/evil.service"; rmdir -- "$CONFIG_DIR"
+# 不确认时保留其他程序的文件。
+node_fixture; rm -f -- "$CONFIG_DIR/other.json"
+printf 'agent' > "$AGENT_BIN"
+confirm() { [[ "$1" == *'确定卸载节点'* ]]; }
+uninstall_node >/dev/null 2>&1
+[[ ! -e "$MARKER" && ! -e "$CONFIG_DIR" && -f "$TEST_DIR/geoip.dat" && -f "$AGENT_BIN" ]]
+confirm() { return 0; }
+rm -f -- "$TEST_DIR/geoip.dat" "$TEST_DIR/geosite.dat" "$AGENT_BIN"
 printf '卸载路径验证通过\n'
