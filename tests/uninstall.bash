@@ -16,7 +16,8 @@ agent_unit_path=''
 systemctl() {
     case "$1" in
         stop) (( stop_fails == 0 )) ;;
-        is-active) [[ "${@: -1}" == mmw-agent ]] && (( agent_active == 1 )) ;;
+        is-active) return 1 ;;
+        list-units) if (( agent_active == 1 )); then printf 'mmw-agent.service loaded active running MMW Agent\n'; fi ;;
         show) printf '%s\n' "$agent_unit_path" ;;
         is-failed) (( failed_state == 1 )) ;;
         reset-failed) failed_state=0 ;;

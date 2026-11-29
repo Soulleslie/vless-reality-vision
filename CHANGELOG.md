@@ -2,6 +2,12 @@
 
 按版本从新到旧排列。已有节点的更新方法见 [README](README.md#已有节点如何更新)。
 
+## v2.7.6
+
+- 新增 `restore-config`：本脚本每次成功修改节点（以及运行 `status`/`show`）时，保存一份只含本脚本写入结构的可用配置（root 600）。配置被面板等其他程序改坏或删掉入站时，一条命令即可恢复，UUID、密钥和端口不变；恢复由后台任务执行，先校验再重启，失败回滚。
+- `status` 新增节点配置检查：VLESS 入站是否存在，端口和 Short ID 是否与安装记录一致，UUID/私钥是否与保存的可用配置一致，配置文件权限是否为 `root:xray 640`，以及配置中是否有不是本脚本写入的内容（如面板的统计、路由、入站标签）。有问题时提示 `restore-config`。
+- 其他 Xray 管理程序改为按正在运行的服务名通用识别（mmw-agent、x-ui、3x-ui、s-ui、XrayR、V2bX、Marzban、Remnawave 节点、Hiddify 等），用于 `status`、`restore-config` 和卸载提示。
+
 ## v2.7.5
 
 卸载区分是否接入了面板等其他 Xray 管理程序（妙妙屋 mmw-agent、x-ui、3x-ui、XrayR、V2bX）：

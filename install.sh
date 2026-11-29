@@ -6,7 +6,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION='2.7.5'
+SCRIPT_VERSION='2.7.6'
 SCRIPT_PATH="${BASH_SOURCE[0]}"
 XRAY_API='https://api.github.com/repos/XTLS/Xray-core/releases'
 XRAY_BIN='/usr/local/bin/xray'
@@ -951,6 +951,135 @@ wait_service() {
     return 1
 }
 
+# 最近一次确认可用的本节点配置（root 600）：其他程序把配置改坏时，restore-config 用它恢复，UUID 与密钥不变。
+good_config_file() { printf '%s/.vless-reality-good.json' "$CONFIG_DIR"; }
+# 本脚本写入的配置结构：固定日志级别、本节点唯一的 VLESS 入站（去掉其他程序加的标签）和本脚本的两个出站。
+# 面板等程序追加的统计、路由、出站和标签都不属于这一结构。
+config_normalize() {
+    jq -e '[.inbounds[]? | select(.protocol == "vless")] as $vless | select(($vless | length) == 1)
+        | {log: {loglevel: "warning"}, inbounds: [$vless[0] | del(.tag)],
+           outbounds: [{protocol: "freedom", tag: "direct"}, {protocol: "blackhole", tag: "blocked"}]}' "$1"
+}
+# 返回 0 表示配置含有不是本脚本写入的内容。
+config_has_foreign() {
+    local normalized
+    normalized="$(config_normalize "$1" 2>/dev/null)" || return 0
+    [[ "$(jq -S . <<< "$normalized")" != "$(jq -S . "$1" 2>/dev/null)" ]]
+}
+# 每行输出一条与安装记录（及已保存的可用配置）不一致的关键项；无输出表示一致。
+# 第二个参数为 nogood 时不与已保存的可用配置比较（本脚本自己修改 UUID/密钥后保存时使用）。
+config_integrity_problems() {
+    local file="$1" count port good
+    count="$(jq '[.inbounds[]? | select(.protocol == "vless")] | length' "$file" 2>/dev/null)" || { printf '配置不是有效的 JSON\n'; return 0; }
+    if [[ "$count" == 0 ]]; then printf '缺少本节点的 VLESS 入站（可能被其他程序删除）\n'; return 0; fi
+    [[ "$count" == 1 ]] || printf '存在 %s 个 VLESS 入站，本脚本只创建 1 个\n' "$count"
+    port="$(jq -r '[.inbounds[] | select(.protocol == "vless")][0].port' "$file")"
+    [[ "$port" == "$PORT" ]] || printf '入站端口 %s 与安装记录的 %s 不一致\n' "$port" "$PORT"
+    jq -e --arg sid "$SHORT_ID" '[.inbounds[] | select(.protocol == "vless")][0].streamSettings.realitySettings.shortIds // [] | index($sid) != null' "$file" >/dev/null 2>&1 \
+        || printf 'REALITY Short ID 与安装记录不一致\n'
+    [[ "${2:-}" != nogood ]] || return 0
+    good="$(good_config_file)"
+    if [[ "$file" != "$good" && -f "$good" && ! -L "$good" ]]; then
+        jq -e -n --slurpfile a "$file" --slurpfile b "$good" '
+            def node: [.inbounds[] | select(.protocol == "vless")][0]
+                | {key: .streamSettings.realitySettings.privateKey, ids: ([.settings.clients[]?.id] | sort)};
+            ($a[0] | node) == ($b[0] | node)' >/dev/null 2>&1 \
+            || printf 'UUID 或 REALITY 私钥与最近保存的可用配置不一致\n'
+    fi
+}
+config_mode_problem() {
+    local mode
+    mode="$(stat -c '%U:%G %a' -- "$CONFIG" 2>/dev/null)" || return 0
+    [[ "$mode" == 'root:xray 640' ]] || printf '配置文件权限为 %s（应为 root:xray 640），含密钥的配置可能被其他用户读取\n' "$mode"
+}
+# 关键项与安装记录一致、且规范化后的配置通过 Xray 检查时，更新已保存的可用配置。
+save_good_config() {
+    local good tmp
+    [[ -f "$CONFIG" && -d "$CONFIG_DIR" && ! -L "$CONFIG_DIR" ]] || return 0
+    [[ -z "$(config_integrity_problems "$CONFIG" nogood)" ]] || return 1
+    good="$(good_config_file)"
+    tmp="$(mktemp "$CONFIG_DIR/.good.XXXXXX")" || return 1
+    if config_normalize "$CONFIG" > "$tmp" 2>/dev/null && chmod 600 "$tmp"; then
+        if [[ -f "$good" && ! -L "$good" ]] && cmp -s -- "$tmp" "$good"; then rm -f -- "$tmp"; return 0; fi
+        if config_ok "$tmp" && mv -f -- "$tmp" "$good"; then return 0; fi
+    fi
+    rm -f -- "$tmp"
+    return 1
+}
+config_drift_report() {
+    local problems line managers good foreign=0
+    problems="$(config_integrity_problems "$CONFIG"; config_mode_problem)"
+    if config_has_foreign "$CONFIG"; then foreign=1; fi
+    managers="$(other_xray_managers)"
+    good="$(good_config_file)"
+    if [[ -z "$problems" ]]; then
+        ok '节点配置：与安装记录一致'
+        # 旧版本节点首次运行时建立可用配置基线。
+        if [[ ! -f "$good" ]]; then save_good_config || true; fi
+    else
+        while IFS= read -r line; do [[ -z "$line" ]] || warn "节点配置：$line"; done <<< "$problems"
+    fi
+    if (( foreign )); then
+        warn "节点配置：含有不是本脚本写入的内容（如面板的流量统计、路由规则或入站标签）${managers:+；正在运行的管理程序：${managers% }}"
+    elif [[ -n "$managers" ]]; then
+        warn "其他 Xray 管理程序正在运行：${managers% }；它可能改写本节点配置。"
+    fi
+    if [[ -n "$problems" ]]; then
+        if [[ -f "$good" ]]; then
+            say "  可运行 $(cmd_name) restore-config 恢复最近一次确认可用的配置（UUID 与密钥不变）。"
+        else
+            say '  尚未保存可用配置，无法自动恢复。'
+        fi
+    fi
+}
+# 恢复最近一次确认可用的配置：前台检查与确认，后台任务按原事务写入、检查、重启，失败回滚。
+restore_config_node() {
+    need_root
+    [[ $# == 0 || ( $# == 1 && "$1" == --yes ) ]] || fail "用法：$(cmd_name) restore-config [--yes]"
+    load_metadata
+    local good managers unit=vless-reality-restore
+    good="$(good_config_file)"
+    [[ -f "$good" && ! -L "$good" ]] || fail '尚未保存可用配置：本脚本成功修改节点，或运行 status / show 时会自动保存。'
+    [[ -z "$(config_integrity_problems "$good" nogood)" ]] || fail '已保存的可用配置与安装记录不一致，未恢复。'
+    if [[ -z "$(config_integrity_problems "$CONFIG"; config_mode_problem)" ]] && ! config_has_foreign "$CONFIG"; then
+        ok '当前配置与安装记录一致，也没有其他程序写入的内容，无需恢复。'
+        return 0
+    fi
+    managers="$(other_xray_managers)"
+    if [[ -n "$managers" ]]; then
+        warn "其他 Xray 管理程序正在运行：${managers% }。恢复后它可能再次改写配置，建议先停止它（例如 systemctl stop mmw-agent）。"
+    fi
+    say '将恢复最近一次确认可用的配置：UUID、密钥、端口等节点参数不变，去掉其他程序写入的内容，并重启 Xray。'
+    if [[ "${1:-}" != --yes ]]; then
+        confirm '确定恢复？[y/N]：' || { say '已取消，未做任何修改。'; return 0; }
+    fi
+    run_node_job "$unit" "$NODE_JOB_NOTE" __restore-config-apply || node_job_failed "$unit" "$?"
+    load_metadata
+    if [[ -n "$(config_integrity_problems "$CONFIG"; config_mode_problem)" ]] || config_has_foreign "$CONFIG"; then
+        fail "后台任务已结束，但配置仍与已保存的可用配置不一致；请查看 journalctl -u $unit。"
+    fi
+    ok '已恢复最近一次确认可用的配置。'
+}
+restore_config_apply() {
+    need_root
+    self_operation_lock
+    load_metadata
+    local good
+    good="$(good_config_file)"
+    [[ -f "$good" && ! -L "$good" && -z "$(config_integrity_problems "$good" nogood)" ]] || fail '已保存的可用配置无效，未恢复。'
+    config_ok "$good" || fail '已保存的可用配置未通过 Xray 检查，未恢复。'
+    node_change "$PORT" '已恢复最近一次确认可用的配置。' install_good_config
+}
+install_good_config() {
+    local tmp
+    tmp="$(mktemp "$CONFIG_DIR/.config.json.XXXXXX")" || return 1
+    if cp -- "$(good_config_file)" "$tmp" && chown root:xray "$tmp" && chmod 640 "$tmp" && mv -f -- "$tmp" "$CONFIG"; then
+        return 0
+    fi
+    rm -f -- "$tmp"
+    return 1
+}
+
 save_manager() {
     local source_file="${BASH_SOURCE[0]}"
     [[ -f "$source_file" && "$source_file" != /dev/fd/* && "$source_file" != /proc/*/fd/* ]] \
@@ -1041,7 +1170,7 @@ clean_config_residue() (
             rmdir -- "$backup" || return 1
         fi
     done
-    for entry in "$CONFIG_DIR"/.config.json.?????? "$CONFIG_DIR"/.private.?????? "$CONFIG_DIR"/.packages.??????; do
+    for entry in "$CONFIG_DIR"/.config.json.?????? "$CONFIG_DIR"/.private.?????? "$CONFIG_DIR"/.packages.?????? "$CONFIG_DIR"/.good.??????; do
         [[ -f "$entry" && ! -L "$entry" ]] || continue
         [[ "$(stat -c %u -- "$entry")" == "$EUID" ]] || { warn "临时配置不属于当前用户，已保留：$entry" >&2; continue; }
         rm -f -- "$entry" || return 1
@@ -1452,6 +1581,7 @@ show_node() (
     printf '%s%s%s\n' "$BOLD" "$link" "$RESET"
     say
     say "已保存到：$LINK_FILE"
+    save_good_config || true
 )
 
 status_node() {
@@ -1487,6 +1617,7 @@ status_node() {
         warn 'VLESS Encryption：服务端与客户端参数不一致，请检查配置和安装记录。'
     fi
     if config_ok; then ok '配置检查：通过'; else warn '配置检查：失败'; fi
+    config_drift_report
     if [[ -n "$(ss -H -ltn "sport = :$PORT" 2>/dev/null)" ]]; then ok '端口监听：正常'; else warn '端口监听：未发现'; fi
     current_ip="$(public_ipv4 || true)"
     if [[ -n "$current_ip" && "$current_ip" != "$SERVER_IP" ]]; then
@@ -2442,14 +2573,13 @@ log_node() {
 }
 
 # 其他会管理 Xray 的程序：仍在运行时，卸载后可能重新创建 Xray 的用户、配置或服务。
-XRAY_MANAGER_UNITS='mmw-agent x-ui 3x-ui XrayR V2bX'
+# 按正在运行的服务名识别常见面板与对接程序（不区分大小写）。
+XRAY_MANAGER_PATTERN='^(mmw-agent|mmwx-.+|x-ui|3x-ui|s-ui|xrayr|v2bx|marzban.*|marzneshin.*|marznode|remnanode|hiddify.*|v2ray-agent|xboard.*|soga|aurora.*)$'
 AGENT_BIN='/usr/local/bin/mmw-agent'
 AGENT_LOG_DIR='/var/log/mmw-agent'
 other_xray_managers() {
-    local unit
-    for unit in $XRAY_MANAGER_UNITS; do
-        if systemctl is-active --quiet "$unit" 2>/dev/null; then printf '%s ' "$unit"; fi
-    done
+    systemctl list-units --type=service --state=running --no-legend --plain 2>/dev/null \
+        | awk '{sub(/[.]service$/, "", $1); print $1}' | grep -iE "$XRAY_MANAGER_PATTERN" | tr '\n' ' ' || true
 }
 # 情况一：已接入面板等管理程序（仍在运行）。默认退出，先在面板移除；也可只卸载节点、保留管理程序。
 # 返回 1 表示取消卸载。
@@ -2491,7 +2621,7 @@ remove_node_config_copies() (
     [[ -n "$key" ]] || return 0
     shopt -s nullglob dotglob
     for entry in "$CONFIG_DIR"/*; do
-        [[ -f "$entry" && ! -L "$entry" && "$entry" != "$MARKER" && "$entry" != "$(package_record_file)" ]] || continue
+        [[ -f "$entry" && ! -L "$entry" && "$entry" != "$MARKER" && "$entry" != "$(package_record_file)" && "$entry" != "$(good_config_file)" ]] || continue
         if jq -e --arg key "$key" 'any(.. | objects | .privateKey? // empty; . == $key)' "$entry" >/dev/null 2>&1; then
             rm -f -- "$entry" || return 1
             say "已删除其他程序留下的本节点配置副本：$entry"
@@ -2617,7 +2747,7 @@ uninstall_node() {
         || systemctl is-active --quiet xray; then
         fail '卸载后仍发现 xray 服务或专用账号，请手动检查。'
     fi
-    rm -f -- "$(package_record_file)" || fail '删除软件包记录失败。'
+    rm -f -- "$(package_record_file)" "$(good_config_file)" || fail '删除软件包记录或已保存的可用配置失败。'
     rm -f -- "$MARKER" || fail '删除安装记录失败。'
     if ! rmdir -- "$CONFIG_DIR" 2>/dev/null; then
         warn "$CONFIG_DIR 中还有其他程序的文件，已保留：$(find "$CONFIG_DIR" -mindepth 1 -maxdepth 1 -printf '%f ' 2>/dev/null)"
@@ -4447,6 +4577,7 @@ VLESS + REALITY + Vision 节点管理脚本 v${SCRIPT_VERSION}
   log [-f|行数]                查看日志
   update [版本]                升级 Xray-core 到最新稳定版，或切换到指定稳定版（可回退）
   self-update                  更新本管理脚本（不重启 Xray、不改节点）
+  restore-config [--yes]       配置被其他程序改坏时，恢复最近一次确认可用的配置（UUID、密钥不变）
   uninstall                    卸载并清理
   cleanup-packages             清理旧版本（≤2.7.0）卸载后遗留的、本脚本安装的软件包
 EOF
@@ -4634,6 +4765,8 @@ main() {
         __update-apply) shift; update_xray "$@" ;;
         self-update) shift; manager_update "$@" ;;
         uninstall) uninstall_node ;;
+        restore-config) shift; restore_config_node "$@" ;;
+        __restore-config-apply) restore_config_apply ;;
         cleanup-packages) shift; cleanup_packages "$@" ;;
         [1-9]|1[0-7]|19|2[0-7])
             need_root
