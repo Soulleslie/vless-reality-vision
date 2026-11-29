@@ -329,6 +329,23 @@ Nginx 保留请求体、超时、持久连接次数等温和约束。`xver=0` �
 
 两种情况下，其他程序在节点目录留下的**本节点配置副本**（含相同 REALITY 私钥，例如 agent 的 `config.json.backup`）都会随节点删除，因为它只包含本节点的密钥；其他不认识的文件保留并逐个列出。本机已无 Xray 时，会询问是否删除其他程序留下的 `geoip.dat`/`geosite.dat`。
 
+### 配置被其他程序改动时：status 与 restore-config
+
+面板 agent 等程序可能直接改写节点配置：追加统计和路由、加入站标签，甚至在面板中删除“探测到的节点”时删掉本脚本的入站。`status` 会检查：
+
+- VLESS 入站是否存在，端口和 REALITY Short ID 是否与安装记录一致；
+- UUID 和 REALITY 私钥是否与最近保存的可用配置一致；
+- 配置文件权限是否仍为 `root:xray 640`（含密钥，不应被其他用户读取）；
+- 配置中是否有不是本脚本写入的内容，以及是否有其他 Xray 管理程序在运行。
+
+本脚本每次成功修改节点，以及运行 `status` / `show` 时，会保存一份只含本脚本写入结构的可用配置（`/usr/local/etc/xray/.vless-reality-good.json`，root 600；关键项与安装记录不一致时不会保存）。配置被改坏时运行：
+
+```bash
+vless-reality restore-config
+```
+
+它先校验已保存的配置，再由后台任务写入、检查并重启 Xray，失败自动回滚；UUID、密钥、端口不变，客户端无需重新导入，同时去掉其他程序写入的内容。若面板 agent 仍在运行，恢复后可能被再次改写，建议先停止它。已保存的可用配置随卸载删除。
+
 ### 软件包清理
 
 脚本每次通过 apt 安装软件包（基础工具 curl/jq/unzip 等、dnsutils、Nginx、Certbot 及插件）前后都会比对已安装列表，只把**本次新装**的软件包（含自动带入的依赖）和新下载的 `.deb` 缓存写入 root:600 的 `/usr/local/etc/xray/.vless-reality-packages`。之后升级、改地址等操作新装的工具也会追加记录。卸载在删除全部文件后最后执行 `apt-get purge`，并删除这些包对应的 `.deb` 缓存，以及 Nginx 包创建、未被改动的默认网页和本次新建的空 `/var/www` 目录；安装失败或在确认前取消时，同样撤销本次新装的软件包。
@@ -398,6 +415,7 @@ vless-reality update               升级 Xray-core 到最新稳定版
 vless-reality update v26.1.18      切换到指定稳定版（可回退）
 vless-reality self-update          更新管理脚本（不重启 Xray、不改节点）
 vless-reality log -f               实时查看日志
+vless-reality restore-config       配置被其他程序改坏时恢复最近一次确认可用的配置
 vless-reality uninstall            卸载并清理
 vless-reality cleanup-packages     清理旧版本卸载后遗留的、本脚本安装的软件包
 ```
