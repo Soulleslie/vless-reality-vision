@@ -6,7 +6,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION='2.7.4'
+SCRIPT_VERSION='2.7.5'
 SCRIPT_PATH="${BASH_SOURCE[0]}"
 XRAY_API='https://api.github.com/repos/XTLS/Xray-core/releases'
 XRAY_BIN='/usr/local/bin/xray'
@@ -2441,6 +2441,86 @@ log_node() {
     journalctl -u xray -n "$arg" --no-pager
 }
 
+# 其他会管理 Xray 的程序：仍在运行时，卸载后可能重新创建 Xray 的用户、配置或服务。
+XRAY_MANAGER_UNITS='mmw-agent x-ui 3x-ui XrayR V2bX'
+AGENT_BIN='/usr/local/bin/mmw-agent'
+AGENT_LOG_DIR='/var/log/mmw-agent'
+other_xray_managers() {
+    local unit
+    for unit in $XRAY_MANAGER_UNITS; do
+        if systemctl is-active --quiet "$unit" 2>/dev/null; then printf '%s ' "$unit"; fi
+    done
+}
+# 情况一：已接入面板等管理程序（仍在运行）。默认退出，先在面板移除；也可只卸载节点、保留管理程序。
+# 返回 1 表示取消卸载。
+uninstall_manager_choice() {
+    local managers choice
+    managers="$(other_xray_managers)"
+    [[ -n "$managers" ]] || return 0
+    warn "检测到这台 VPS 已接入其他 Xray 管理程序（正在运行）：${managers% }。"
+    say '  1. 先退出：到面板中删除这台服务器（会卸载 agent），再重新运行卸载【推荐，可彻底清理】'
+    say '  2. 只卸载节点，保留管理程序：探针继续运行；它的 Xray 规则数据文件保留，含本节点密钥的配置备份仍会删除'
+    warn '   保留时它可能重新创建 Xray 用户或配置，届时重新安装节点会被拒绝，需要先移除它。'
+    read -r -p '请选择 [1-2]（回车 1）：' choice || return 1
+    [[ "${choice:-1}" == 2 ]]
+}
+# 情况二：未接入面板。此前安装过的 mmw-agent 若已停止但文件仍在，列出后经确认删除。
+offer_remove_agent_residue() {
+    local unit_file='' residue=() path
+    [[ -z "$(other_xray_managers)" ]] || return 0
+    unit_file="$(systemctl show -p FragmentPath --value mmw-agent.service 2>/dev/null)" || unit_file=''
+    # 只接受标准位置的 mmw-agent.service，其他路径一律不删。
+    [[ "$unit_file" =~ ^(/etc/systemd/system|/lib/systemd/system|/usr/lib/systemd/system)/mmw-agent[.]service$ ]] || unit_file=''
+    for path in "$AGENT_BIN" "$AGENT_LOG_DIR" "$unit_file"; do
+        [[ -n "$path" && ( -e "$path" || -L "$path" ) ]] && residue+=("$path")
+    done
+    (( ${#residue[@]} )) || return 0
+    say "发现面板 agent（mmw-agent，已停止）留下的文件：${residue[*]}"
+    say '它们不是本脚本创建的；若已不再使用面板，可一并删除。'
+    if confirm '是否删除这些 agent 残留？[y/N]：'; then
+        systemctl disable mmw-agent.service >/dev/null 2>&1 || true
+        rm -rf -- "${residue[@]}" && systemctl daemon-reload && ok '已删除 agent 残留。'
+    else
+        say '已保留 agent 残留。'
+    fi
+}
+# 节点目录中含本节点 REALITY 私钥的文件只是本节点配置的副本（如面板 agent 的 config.json.backup），
+# 内容全是本节点的密钥，随节点一同删除；其他未知文件保留并列出。
+remove_node_config_copies() (
+    local key="$1" entry
+    [[ -n "$key" ]] || return 0
+    shopt -s nullglob dotglob
+    for entry in "$CONFIG_DIR"/*; do
+        [[ -f "$entry" && ! -L "$entry" && "$entry" != "$MARKER" && "$entry" != "$(package_record_file)" ]] || continue
+        if jq -e --arg key "$key" 'any(.. | objects | .privateKey? // empty; . == $key)' "$entry" >/dev/null 2>&1; then
+            rm -f -- "$entry" || return 1
+            say "已删除其他程序留下的本节点配置副本：$entry"
+        fi
+    done
+)
+# Xray 的规则数据文件不是本脚本安装的；本机已无 Xray 时询问是否一并删除。
+offer_remove_xray_assets() {
+    local file assets=()
+    for file in "${XRAY_BIN%/*}/geoip.dat" "${XRAY_BIN%/*}/geosite.dat"; do
+        if [[ -f "$file" && ! -L "$file" ]] && ! dpkg -S "$file" >/dev/null 2>&1; then assets+=("$file"); fi
+    done
+    (( ${#assets[@]} )) || return 0
+    hash -r
+    if type -P xray >/dev/null 2>&1; then
+        say "保留 Xray 规则数据文件（本机仍有其他 Xray）：${assets[*]}"
+        return 0
+    fi
+    if [[ -n "$(other_xray_managers)" ]]; then
+        say "保留 Xray 规则数据文件（面板等管理程序仍在运行，可能需要）：${assets[*]}"
+        return 0
+    fi
+    say "发现其他程序留下的 Xray 规则数据文件，本机已不再有 Xray 使用它们：${assets[*]}"
+    if confirm '是否一并删除？[y/N]：'; then
+        rm -f -- "${assets[@]}" && ok '已删除 Xray 规则数据文件。'
+    else
+        say '已保留。'
+    fi
+}
 uninstall_node() {
     need_root
     self_operation_lock allow-transport-pending
@@ -2481,6 +2561,8 @@ uninstall_node() {
         if shortcut_is_ours; then rm -f -- "$SHORTCUT" || fail '删除快捷命令失败。'; fi
         if [[ -f "$MANAGER" ]]; then rm -f -- "$MANAGER" || fail '删除管理脚本失败。'; fi
         ok '本脚本的残留文件已清理。'
+        offer_remove_xray_assets
+        offer_remove_agent_residue
         remove_recorded_packages "$package_record"
         return 0
     fi
@@ -2489,8 +2571,13 @@ uninstall_node() {
     local package_record
     package_record="$(load_package_record)"
     package_removal_notice "$package_record"
+    uninstall_manager_choice || { say '已取消卸载。请先在面板中删除这台服务器，再运行卸载。'; return 0; }
     confirm '确定卸载节点并清理本脚本创建的全部文件？[y/N]：' || { say '已取消卸载。'; return 0; }
     checker_cleanup_preflight || fail 'RealityChecker 程序已改变，未继续卸载。'
+    local node_key=''
+    if [[ -f "$CONFIG" ]]; then
+        node_key="$(jq -r '[.inbounds[]? | select(.protocol == "vless") | .streamSettings.realitySettings.privateKey // empty][0] // empty' "$CONFIG" 2>/dev/null)" || node_key=''
+    fi
     if [[ -e "$SERVICE" ]]; then
         [[ -f "$SERVICE" && ! -L "$SERVICE" ]] || fail '服务文件不是普通文件，已停止以保护现有服务。'
         grep -qFx 'ExecStart=/usr/local/bin/xray run -config /usr/local/etc/xray/config.json' "$SERVICE" \
@@ -2512,6 +2599,7 @@ uninstall_node() {
     rm -f -- "$XRAY_BIN" "$LINK_FILE" || fail '删除 Xray 程序或节点链接失败。'
     rm -f -- "$CONFIG" || fail '删除节点配置失败。'
     clean_config_residue || fail '清理配置备份失败；保留安装记录以便重试。'
+    remove_node_config_copies "$node_key" || fail '删除本节点配置副本失败；保留安装记录以便重试。'
     clean_runtime_residue || fail '清理临时文件失败；保留安装记录以便重试。'
     if getent passwd xray >/dev/null 2>&1; then
         userdel xray || fail '删除 xray 用户失败；保留安装记录以便重试。'
@@ -2532,9 +2620,14 @@ uninstall_node() {
     rm -f -- "$(package_record_file)" || fail '删除软件包记录失败。'
     rm -f -- "$MARKER" || fail '删除安装记录失败。'
     if ! rmdir -- "$CONFIG_DIR" 2>/dev/null; then
-        warn "$CONFIG_DIR 中还有其他文件，已保留该目录及其中内容。"
+        warn "$CONFIG_DIR 中还有其他程序的文件，已保留：$(find "$CONFIG_DIR" -mindepth 1 -maxdepth 1 -printf '%f ' 2>/dev/null)"
     fi
     ok '节点和本脚本创建的文件已清理。云安全组规则、客户端节点和系统日志未改动。'
+    offer_remove_xray_assets
+    offer_remove_agent_residue
+    if [[ -n "$(other_xray_managers)" ]]; then
+        warn "其他 Xray 管理程序仍在运行：$(other_xray_managers)；如需完全清理，请另行移除它。"
+    fi
     # 最后卸载本脚本安装的软件包（可能包括 jq/curl 等本脚本自身使用的工具）。
     remove_recorded_packages "$package_record"
 }
