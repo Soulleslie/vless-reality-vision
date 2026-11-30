@@ -27,9 +27,21 @@ jobs:
           done
       - name: Obtain and verify official stable Xray
         shell: bash
+        env:
+          # 匿名 GitHub API 按 IP 限流，共享的 CI 出口常返回 403；只在本步骤带只读令牌并重试。
+          GH_API_TOKEN: ${{ github.token }}
         run: |
+          CURL_HOME="$(mktemp -d)"; export CURL_HOME
+          printf 'header = "Authorization: Bearer %s"\n' "$GH_API_TOKEN" > "$CURL_HOME/.curlrc"
+          chmod 600 "$CURL_HOME/.curlrc"
+          trap 'rm -rf -- "$CURL_HOME"' EXIT
           source <(sed '$d' install.sh)
           TEMP_DIR="$(mktemp -d)"
+          for attempt in 1 2 3; do
+            if (fetch_release_metadata latest "$(arch_asset)" >/dev/null); then break; fi
+            [[ "$attempt" != 3 ]] || exit 1
+            sleep $((attempt * 20))
+          done
           fetch_release_metadata latest "$(arch_asset)"
           download_verified_release "$TEMP_DIR/xray.zip"
           unzip -q "$TEMP_DIR/xray.zip" xray -d "$TEMP_DIR"

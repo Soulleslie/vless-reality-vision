@@ -148,4 +148,27 @@ load_metadata
 [[ "$(jq -r '.inbounds[0].streamSettings.realitySettings.privateKey' "$CONFIG")" == EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE ]]
 ! config_has_foreign "$CONFIG" && ! handoff_active && flag xray-active && flag xray-enabled || exit 1
 [[ -f "$(good_config_file)" && -z "$(config_integrity_problems "$CONFIG")" ]]
-printf '面板托管：拒绝条件、停用与记录、托管状态显示、冲突操作拦截、收回的拒绝/回滚/成功与无可用配置时重建测试通过\n'
+
+# 7. 未托管时：面板运行即提前提醒；本脚本用户被面板清理后，status 明确报告、show 不再输出失效链接。
+fixture; rm -f "$STATE/agent"
+output="$(show_command 2>&1)"
+[[ "$output" == *'vless://00000000-0000-4000-8000-000000000000@'* && "$output" != *'面板'* ]] || { printf '%s\n' "$output"; exit 1; }
+[[ "$(config_drift_report 2>&1)" != *'handoff'* ]]
+touch "$STATE/agent"
+output="$(show_command 2>&1)"
+[[ "$output" == *'vless://'* && "$output" == *'管理程序正在运行：mmw-agent'* && "$output" == *'会替换节点用户'*'handoff'* ]] || { printf '%s\n' "$output"; exit 1; }
+[[ "$(config_drift_report 2>&1)" == *'会替换节点用户'*'handoff'* ]]
+# 面板把本脚本的 default 用户换成面板用户（保留 Vision flow，链接仍能“生成”）。
+jq '.inbounds[0].settings.clients = [{id: "33333333-3333-4333-8333-333333333333", email: "byleslieio__vless-443", flow: "xtls-rprx-vision"}]' \
+    "$CONFIG" > "$CONFIG.new" && mv "$CONFIG.new" "$CONFIG"
+link_before="$(sha256sum "$LINK_FILE")"
+output="$(show_command 2>&1)"
+[[ "$output" == *'本脚本创建的用户已不在配置中'* && "$output" != *'vless://'* && "$output" == *'handoff'* ]] || { printf '%s\n' "$output"; exit 1; }
+[[ "$(sha256sum "$LINK_FILE")" == "$link_before" ]]
+[[ "$(config_drift_report 2>&1)" == *'节点用户：本脚本创建的用户已不在配置中'* ]]
+rm -f "$STATE/agent"
+[[ "$(show_command 2>&1)" == *'restore-config'* ]]
+# 旧配置没有 default 标记但仍含链接中的 UUID：不算缺失。
+jq '.inbounds[0].settings.clients = [{id: "00000000-0000-4000-8000-000000000000", flow: "xtls-rprx-vision"}]' "$CONFIG" > "$CONFIG.new" && mv "$CONFIG.new" "$CONFIG"
+! script_user_missing || exit 1
+printf '面板托管：拒绝条件、停用与记录、托管状态显示、冲突操作拦截、收回的拒绝/回滚/成功、无可用配置时重建，以及托管前提醒与本脚本用户缺失检测测试通过\n'

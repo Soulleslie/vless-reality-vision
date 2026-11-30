@@ -6,7 +6,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION='2.8.1'
+SCRIPT_VERSION='2.8.2'
 SCRIPT_PATH="${BASH_SOURCE[0]}"
 XRAY_API='https://api.github.com/repos/XTLS/Xray-core/releases'
 XRAY_BIN='/usr/local/bin/xray'
@@ -970,6 +970,26 @@ save_good_config() {
     rm -f -- "$tmp"
     return 1
 }
+# 本脚本创建的用户（标记 email=default，或已保存链接中的 UUID）是否已不在配置中，例如被面板定时清理。
+script_user_missing() {
+    local uuid=''
+    [[ -f "$CONFIG" ]] || return 1
+    jq -e '[.inbounds[]? | select(.protocol == "vless") | .settings.clients[]? | select(.email == "default")] | length > 0' \
+        "$CONFIG" >/dev/null 2>&1 && return 1
+    if [[ -f "$LINK_FILE" && ! -L "$LINK_FILE" ]]; then
+        uuid="$(sed -n 's|^vless://\([0-9a-fA-F-]\{36\}\)@.*|\1|p' "$LINK_FILE" | sed -n 1p)"
+    fi
+    if [[ -n "$uuid" ]] && jq -e --arg id "$uuid" '[.inbounds[]? | select(.protocol == "vless") | .settings.clients[]? | select(.id == $id)] | length > 0' \
+        "$CONFIG" >/dev/null 2>&1; then
+        return 1
+    fi
+    return 0
+}
+# 面板等管理程序正在运行、但尚未 handoff：提前说明面板会接管用户，本脚本的链接之后会失效。
+panel_takeover_hint() {
+    [[ -n "$1" ]] || return 0
+    say "  面板（${1% }）接入后会替换节点用户，本脚本的链接之后会失效：如交给面板管理，客户端请改用面板的订阅，并运行 $(cmd_name) handoff。"
+}
 config_drift_report() {
     local problems integrity line managers good foreign=0
     integrity="$(config_integrity_problems "$CONFIG")"
@@ -984,11 +1004,15 @@ config_drift_report() {
     else
         while IFS= read -r line; do [[ -z "$line" ]] || warn "节点配置：$line"; done <<< "$problems"
     fi
+    if script_user_missing; then
+        warn '节点用户：本脚本创建的用户已不在配置中（可能被面板清理），本脚本的链接已失效。'
+    fi
     if (( foreign )); then
         warn "节点配置：含有不是本脚本写入的内容（如面板的流量统计、路由规则或入站标签）${managers:+；正在运行的管理程序：${managers% }}"
     elif [[ -n "$managers" ]]; then
         warn "其他 Xray 管理程序正在运行：${managers% }；它可能改写本节点配置。"
     fi
+    panel_takeover_hint "$managers"
     if [[ -n "$problems" ]]; then
         if [[ -f "$good" ]]; then
             say "  可运行 $(cmd_name) restore-config 恢复最近一次确认可用的配置（UUID 与密钥不变）。"
@@ -1160,7 +1184,22 @@ show_command() {
         warn '节点已交给面板托管：本脚本保存的链接已失效，请使用面板的订阅。'
         return 0
     fi
+    local managers
+    managers="$(other_xray_managers)"
+    if script_user_missing; then
+        warn '本脚本创建的用户已不在配置中（可能被面板清理），本脚本的链接已失效，不再输出。'
+        if [[ -n "$managers" ]]; then
+            say "  节点由面板（${managers% }）管理时，客户端请使用面板的订阅，并运行 $(cmd_name) handoff。"
+        else
+            say "  如需本脚本的节点：有可用配置时运行 $(cmd_name) restore-config；否则重新安装节点。"
+        fi
+        return 0
+    fi
     show_node
+    if [[ -n "$managers" ]]; then
+        warn "注意：面板等管理程序正在运行：${managers% }。"
+        panel_takeover_hint "$managers"
+    fi
 }
 panel_menu() {
     need_root
