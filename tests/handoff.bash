@@ -119,4 +119,33 @@ output="$(takeback_node --yes 2>&1)"
 [[ "$(takeback_node 2>&1)" == *'无需收回'* ]]
 # 收回后恢复正常管理。
 [[ "$(show_command 2>&1)" == *'vless://'* ]]
-printf '面板托管：拒绝条件、停用与记录、托管状态显示、冲突操作拦截、收回的拒绝/回滚/成功测试通过\n'
+
+# 6. 没有可用配置时的重建：takeback --rebuild 保留端口、SNI，生成新的 UUID/密钥/Short ID。
+TFO_SYSCTL="$TEST_DIR/no-tfo.conf"
+generate_reality_keys() { printf '%s\n' EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF; }
+touch "$STATE/agent"; handoff_node --yes >/dev/null 2>&1
+touch "$STATE/agent-port"; panel_rewrite; rm -f "$STATE/agent-port" -- "$(good_config_file)"
+old_sid="$SHORT_ID"
+# 托管前开启过 VLESS Encryption：重建后服务端与客户端参数都必须重置为关闭。
+CLIENT_ENCRYPTION=mlkem768x25519plus.native.0rtt.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+VLESS_DECRYPTION=mlkem768x25519plus.native.600s.BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB
+write_marker
+[[ "$( (takeback_node --yes) 2>&1)" == *'takeback --rebuild'* ]] && handoff_active || exit 1
+[[ "$( (takeback_node --bad) 2>&1)" == *'用法'* ]]
+# 重建后启动失败：配置与安装记录都恢复，保持托管。
+state_before="$(sha256sum "$CONFIG" "$MARKER")"
+touch "$STATE/start-fails"
+[[ "$( (takeback_node --rebuild --yes) 2>&1)" == *'收回失败'* ]]
+[[ "$(sha256sum "$CONFIG" "$MARKER")" == "$state_before" ]] && handoff_active && ! flag xray-enabled || exit 1
+rm -f "$STATE/start-fails"
+# 成功：参数顺序不限；新 UUID 与密钥写入配置和安装记录，端口与 SNI 不变，保存可用配置并删除托管记录。
+output="$(takeback_node --yes --rebuild 2>&1)"
+[[ "$output" == *'将重建本脚本的节点'* && "$output" == *'旧链接全部失效'* && "$output" == *'vless://22222222-2222-4222-8222-222222222222@'* ]] || { printf '%s\n' "$output"; exit 1; }
+load_metadata
+[[ "$PUBLIC_KEY" == FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF && "$SHORT_ID" != "$old_sid" && "$CLIENT_ENCRYPTION" == none ]]
+[[ "$(config_decryption)" == none ]]
+[[ "$PORT" == 443 && "$SNI" == camouflage.example.net && "$(config_uuid)" == 22222222-2222-4222-8222-222222222222 ]]
+[[ "$(jq -r '.inbounds[0].streamSettings.realitySettings.privateKey' "$CONFIG")" == EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE ]]
+! config_has_foreign "$CONFIG" && ! handoff_active && flag xray-active && flag xray-enabled || exit 1
+[[ -f "$(good_config_file)" && -z "$(config_integrity_problems "$CONFIG")" ]]
+printf '面板托管：拒绝条件、停用与记录、托管状态显示、冲突操作拦截、收回的拒绝/回滚/成功与无可用配置时重建测试通过\n'
