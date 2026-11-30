@@ -6,7 +6,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION='2.8.0'
+SCRIPT_VERSION='2.8.1'
 SCRIPT_PATH="${BASH_SOURCE[0]}"
 XRAY_API='https://api.github.com/repos/XTLS/Xray-core/releases'
 XRAY_BIN='/usr/local/bin/xray'
@@ -1095,40 +1095,63 @@ handoff_node() {
 }
 takeback_node() {
     need_root
-    [[ $# == 0 || ( $# == 1 && "$1" == --yes ) ]] || fail "用法：$(cmd_name) takeback [--yes]"
+    local arg yes=0 rebuild=0
+    for arg in "$@"; do
+        case "$arg" in --yes) yes=1 ;; --rebuild) rebuild=1 ;; *) fail "用法：$(cmd_name) takeback [--rebuild] [--yes]" ;; esac
+    done
     self_operation_lock
     load_metadata
     handoff_active || { ok '节点不在面板托管状态，无需收回。'; return 0; }
-    local names good backup managers
+    local names good backup managers mode=restore uuid keys=()
     names="$(port_listener_names)"
     if [[ -n "$names" || -n "$(ss -H -ltn "sport = :$PORT" 2>/dev/null)" ]]; then
         fail "TCP $PORT 仍由 ${names:-其他程序 }占用：请先在面板中删除这台服务器（或改回外置 Xray），再运行 takeback。"
     fi
     good="$(good_config_file)"
     if [[ ! -f "$good" || -L "$good" || -n "$(config_integrity_problems "$good" nogood)" ]] || ! config_ok "$good"; then
-        fail '没有可用的已保存配置，无法收回：请卸载后重新安装节点（会生成新的 UUID 和密钥，客户端需重新导入）。'
+        (( rebuild )) || fail "没有可用的已保存配置，无法直接收回：可运行 $(cmd_name) takeback --rebuild，保留网站、证书、端口和 SNI，生成新的 UUID 与 REALITY 密钥重建节点（客户端需重新导入）。"
+        mode=rebuild
     fi
     managers="$(other_xray_managers)"
     if [[ -n "$managers" ]]; then
         warn "面板程序仍在运行：${managers% }。即使已改回外置模式，它仍可能改写配置；建议在面板中删除这台服务器。"
     fi
-    say '将用最近一次确认可用的配置恢复本脚本的节点并启动 Xray（UUID、密钥不变），之后客户端改用本脚本的链接。'
-    if [[ "${1:-}" != --yes ]]; then
+    if [[ "$mode" == restore ]]; then
+        say '将用最近一次确认可用的配置恢复本脚本的节点并启动 Xray（UUID、密钥不变），之后客户端改用本脚本的链接。'
+    else
+        say "将重建本脚本的节点：保留端口 $PORT、SNI $SNI$([[ "$NODE_MODE" == self ]] && printf '、自有域名网站和证书')，"
+        say '  生成新的 UUID、REALITY 密钥和 Short ID，使用 TCP + REALITY + Vision；VLESS Encryption 关闭（之后可用 vlessenc on 开启）。'
+        warn '  旧链接全部失效，客户端需重新导入新链接。'
+    fi
+    if (( ! yes )); then
         confirm '确定收回管理？[y/N]：' || { say '已取消，未做任何修改。'; return 0; }
     fi
     backup="$(mktemp -d "$CONFIG_DIR/.change-backup.XXXXXX")" || fail '无法创建配置备份，未修改。'
     backup_state "$backup" || { rm -rf -- "$backup"; fail '备份节点配置失败，未修改。'; }
-    if ! install_good_config || ! config_ok || ! systemctl enable xray >/dev/null 2>&1 \
-        || ! systemctl start xray || ! wait_service 10; then
-        systemctl disable --now xray >/dev/null 2>&1 || true
-        restore_state "$backup" 0 || fail "恢复失败，备份保留在 $backup；请检查后重试。"
-        rm -rf -- "$backup"
-        fail '收回失败：本脚本的 Xray 未能正常启动，已恢复原配置并保持托管状态。'
+    if [[ "$mode" == rebuild ]]; then
+        uuid="$($XRAY_BIN uuid)" || uuid=''
+        mapfile -t keys < <(generate_reality_keys)
+        if [[ ! "$uuid" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || (( ${#keys[@]} != 2 )); then
+            rm -rf -- "$backup"
+            fail '无法生成新的 UUID 或 REALITY 密钥，未修改。'
+        fi
+        PUBLIC_KEY="${keys[1]}"; SHORT_ID="$(openssl rand -hex 8)"
+        CLIENT_ENCRYPTION=none; VLESS_DECRYPTION=none; XHTTP_PATH=''
+        TFO_ENABLED=0
+        if tfo_sysctl_is_ours; then TFO_ENABLED=1; fi
     fi
+    if { if [[ "$mode" == rebuild ]]; then write_config "$uuid" "${keys[0]}" && write_marker; else install_good_config; fi; } \
+        && config_ok && systemctl enable xray >/dev/null 2>&1 && systemctl start xray && wait_service 10; then
+        rm -rf -- "$backup"
+        rm -f -- "$(handoff_file)" || fail '删除托管记录失败。'
+        show_node
+        ok '已收回由本脚本管理；客户端请重新导入上面的链接。'
+        return 0
+    fi
+    systemctl disable --now xray >/dev/null 2>&1 || true
+    restore_state "$backup" 0 || fail "恢复失败，备份保留在 $backup；请检查后重试。"
     rm -rf -- "$backup"
-    rm -f -- "$(handoff_file)" || fail '删除托管记录失败。'
-    show_node
-    ok '已收回由本脚本管理；客户端请重新导入上面的链接。'
+    fail '收回失败：本脚本的 Xray 未能正常启动，已恢复原配置并保持托管状态。'
 }
 show_command() {
     need_root
@@ -4560,7 +4583,7 @@ VLESS + REALITY + Vision 节点管理脚本 v${SCRIPT_VERSION}
   self-update                  更新本管理脚本（不重启 Xray、不改节点）
   restore-config [--yes]       配置被其他程序改坏时，恢复最近一次确认可用的配置（UUID、密钥不变）
   handoff [--yes]              节点交给面板（内联 Xray）托管：停用本脚本的 Xray，不再修改节点
-  takeback [--yes]             从面板收回：用已保存的可用配置恢复本脚本的节点并启动
+  takeback [--rebuild] [--yes] 从面板收回：用已保存的可用配置恢复；没有时 --rebuild 保留网站/证书/端口/SNI 并生成新 UUID 与密钥
   uninstall                    卸载并清理
   cleanup-packages             清理旧版本（≤2.7.0）卸载后遗留的、本脚本安装的软件包
 EOF

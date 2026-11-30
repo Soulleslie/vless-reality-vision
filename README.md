@@ -348,7 +348,17 @@ vless-reality handoff
 vless-reality takeback
 ```
 
-它用托管前保存的可用配置恢复本脚本的节点（UUID、密钥不变），启用并启动 Xray；启动失败时恢复原配置并保持托管。没有可用配置时会提示需要重新安装节点。
+它用托管前保存的可用配置恢复本脚本的节点（UUID、密钥不变），启用并启动 Xray；启动失败时恢复原配置并保持托管。
+
+托管时面板已替换了用户等情况下，可能没有可用配置（`handoff` 会提示“当前配置无法保存为可用配置”）。这时用：
+
+```bash
+vless-reality takeback --rebuild
+```
+
+它保留端口、SNI、自有域名网站和证书，生成新的 UUID、REALITY 密钥和 Short ID，写入 TCP + REALITY + Vision 配置后启动；TFO 沿用本脚本的内核设置，VLESS Encryption 为关闭（可再用 `vlessenc on` 开启）。旧链接全部失效，客户端需重新导入。失败时恢复配置和安装记录并保持托管。重建成功后会保存可用配置，之后再次托管、误删面板节点时可直接 `takeback`。
+
+**误删了面板里的节点**：先在面板中删除这台服务器（或确认端口已释放），运行 `takeback`（没有可用配置时加 `--rebuild`）恢复本脚本的节点；若仍要交给面板，再在面板中探测导入并切换为内联 Xray，最后重新运行 `handoff`。
 
 本脚本每次成功修改节点，以及运行 `status` / `show` 时，会保存一份只含本脚本写入结构的可用配置（`/usr/local/etc/xray/.vless-reality-good.json`，root 600；关键项与安装记录不一致时不会保存）。配置被改坏时运行：
 
