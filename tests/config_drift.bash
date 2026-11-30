@@ -12,9 +12,11 @@ SCRIPT_PATH="$ROOT/install.sh"; JOB_LOG="$TEST_DIR/jobs"
 mkdir -p "$CONFIG_DIR"
 need_root() { :; }; chown() { :; }; port_free() { return 0; }
 MANAGERS=''
+MAIN_PID=0
 systemctl() {
     case "$1" in
         list-units) printf '%b' "$MANAGERS" ;;
+        show) printf '%s\n' "$MAIN_PID" ;;
         is-active) return 1 ;;
         *) return 1 ;;
     esac
@@ -142,4 +144,37 @@ MANAGERS='x-ui.service loaded active running x-ui\nXrayR.service loaded active r
 [[ "$(other_xray_managers)" == 'x-ui XrayR marzban-node ' ]]
 MANAGERS=''
 [[ -z "$(other_xray_managers)" ]]
-printf '配置漂移检测、可用配置保存与 restore-config 恢复测试通过\n'
+
+# 9. 端口监听核对占用者（数据取自真实 VPS 的 ss 输出）。
+LISTENER=''
+ss() { [[ "$*" == *-ltnp* ]] && printf '%s\n' "$LISTENER"; return 0; }
+MAIN_PID=253588
+LISTENER='LISTEN 0 8192 *:443 *:* users:(("xray",pid=253588,fd=3))'
+[[ "$(port_listener_report 2>&1)" == *'端口监听：正常（本脚本的 Xray）'* ]]
+# 面板内联 Xray 占用 443：写明占用者并说明交给面板时的预期状态。
+MAIN_PID=0
+LISTENER='LISTEN 0 8192 *:443 *:* users:(("mmw-agent",pid=266031,fd=6))'
+output="$(port_listener_report 2>&1)"
+[[ "$output" == *'由 mmw-agent(266031) 占用，不是本脚本的 Xray'* && "$output" == *'systemctl disable xray'* && "$output" != *'正常'* ]] || { printf '%s\n' "$output"; exit 1; }
+# 其他程序占用：只报告占用者，不给面板提示。
+LISTENER='LISTEN 0 511 *:443 *:* users:(("nginx",pid=10,fd=5),("nginx",pid=11,fd=5))'
+output="$(port_listener_report 2>&1)"
+[[ "$output" == *'由 nginx(10) nginx(11) 占用'* && "$output" != *'面板'* ]] || { printf '%s\n' "$output"; exit 1; }
+# 另一个 xray 进程（不是 xray.service 的主进程）也不算本脚本的 Xray。
+MAIN_PID=999
+LISTENER='LISTEN 0 8192 *:443 *:* users:(("xray",pid=253588,fd=3))'
+[[ "$(port_listener_report 2>&1)" == *'由 xray(253588) 占用，不是本脚本的 Xray'* ]]
+LISTENER=''
+[[ "$(port_listener_report 2>&1)" == *'无程序监听'* ]]
+unset -f ss
+
+# 10. 只有权限被改（如 agent 改为 644）时仍保存可用配置基线，便于 restore-config 恢复并修正权限。
+fixture; rm -f -- "$(good_config_file)"
+config_mode_problem() { printf '配置文件权限为 root:root 644（应为 root:xray 640）\n'; }
+output="$(config_drift_report 2>&1)"
+[[ -f "$(good_config_file)" && "$output" == *'权限为 root:root 644'* && "$output" == *'restore-config'* ]] || { printf '%s\n' "$output"; exit 1; }
+# 入站缺失时仍不保存。
+rm -f -- "$(good_config_file)"; jq '.inbounds = []' "$CONFIG" > "$CONFIG.new" && mv "$CONFIG.new" "$CONFIG"
+config_drift_report >/dev/null 2>&1
+[[ ! -f "$(good_config_file)" ]]
+printf '配置漂移检测、可用配置保存、端口占用者核对与 restore-config 恢复测试通过\n'
