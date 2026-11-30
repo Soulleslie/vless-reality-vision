@@ -6,7 +6,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION='2.7.6'
+SCRIPT_VERSION='2.7.7'
 SCRIPT_PATH="${BASH_SOURCE[0]}"
 XRAY_API='https://api.github.com/repos/XTLS/Xray-core/releases'
 XRAY_BIN='/usr/local/bin/xray'
@@ -1007,15 +1007,16 @@ save_good_config() {
     return 1
 }
 config_drift_report() {
-    local problems line managers good foreign=0
-    problems="$(config_integrity_problems "$CONFIG"; config_mode_problem)"
+    local problems integrity line managers good foreign=0
+    integrity="$(config_integrity_problems "$CONFIG")"
+    problems="$integrity$(config_mode_problem)"
     if config_has_foreign "$CONFIG"; then foreign=1; fi
     managers="$(other_xray_managers)"
     good="$(good_config_file)"
+    # 旧版本节点首次运行时建立可用配置基线：只看入站与关键项；权限问题照常提示，恢复时一并修正。
+    if [[ -z "$integrity" && ! -f "$good" ]]; then save_good_config || true; fi
     if [[ -z "$problems" ]]; then
         ok '节点配置：与安装记录一致'
-        # 旧版本节点首次运行时建立可用配置基线。
-        if [[ ! -f "$good" ]]; then save_good_config || true; fi
     else
         while IFS= read -r line; do [[ -z "$line" ]] || warn "节点配置：$line"; done <<< "$problems"
     fi
@@ -1030,6 +1031,27 @@ config_drift_report() {
         else
             say '  尚未保存可用配置，无法自动恢复。'
         fi
+    fi
+}
+# 端口监听：核对监听者是否为本脚本的 Xray（xray.service 的主进程），否则写明占用者。
+port_listener_report() {
+    local line names main_pid name managed=0
+    line="$(ss -H -ltnp "sport = :$PORT" 2>/dev/null)"
+    if [[ -z "$line" ]]; then warn "端口监听：TCP $PORT 无程序监听"; return 0; fi
+    names="$(grep -oE '\("[^"]+",pid=[0-9]+' <<< "$line" | sed -E 's/^\("([^"]+)",pid=([0-9]+)$/\1(\2)/' | sort -u | tr '\n' ' ')"
+    if [[ -z "$names" ]]; then ok '端口监听：正常'; return 0; fi
+    main_pid="$(systemctl show -p MainPID --value xray 2>/dev/null)" || main_pid=''
+    if [[ "$names" =~ ^xray\(([0-9]+)\)\ $ && "${BASH_REMATCH[1]}" == "$main_pid" ]]; then
+        ok '端口监听：正常（本脚本的 Xray）'
+        return 0
+    fi
+    warn "端口监听：TCP $PORT 由 ${names% } 占用，不是本脚本的 Xray"
+    for name in $names; do
+        if grep -qiE "$XRAY_MANAGER_PATTERN" <<< "${name%%(*}"; then managed=1; fi
+    done
+    if (( managed )); then
+        say '  节点当前由面板等管理程序运行（如 mmw-agent 的内联 Xray），本脚本的 Xray 不在服务。'
+        say "  已交给面板管理时这是预期状态：请执行 systemctl disable xray，并只在面板中修改节点；客户端使用面板的订阅。"
     fi
 }
 # 恢复最近一次确认可用的配置：前台检查与确认，后台任务按原事务写入、检查、重启，失败回滚。
@@ -1618,7 +1640,7 @@ status_node() {
     fi
     if config_ok; then ok '配置检查：通过'; else warn '配置检查：失败'; fi
     config_drift_report
-    if [[ -n "$(ss -H -ltn "sport = :$PORT" 2>/dev/null)" ]]; then ok '端口监听：正常'; else warn '端口监听：未发现'; fi
+    port_listener_report
     current_ip="$(public_ipv4 || true)"
     if [[ -n "$current_ip" && "$current_ip" != "$SERVER_IP" ]]; then
         if [[ "$(client_address_mode)" == ip ]]; then
