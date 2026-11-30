@@ -17,7 +17,7 @@ APT_HISTORY=/nonexistent/vless-apt-history # 测试不得读取主机的 apt 历
 TEST_DIR="$(mktemp -d)"; trap 'rm -rf -- "$TEST_DIR"' EXIT
 MANAGER="$TEST_DIR/vless-reality-setup.sh"; SELF_DIR="$TEST_DIR/no-self"; CONFIG_DIR="$TEST_DIR/no-config"
 LINK_FILE="$TEST_DIR/link.txt"; XRAY_BIN="$TEST_DIR/bin/xray"; TFO_SYSCTL="$TEST_DIR/tfo.conf"
-CHECKER_BIN="$TEST_DIR/bin/reality-checker"; SHORTCUT="$TEST_DIR/shortcut"
+SHORTCUT="$TEST_DIR/shortcut"
 mkdir -p "$TEST_DIR/bin"
 need_root() { :; }
 REMOTE="$TEST_DIR/remote.sh"; DOWNLOAD=ok

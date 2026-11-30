@@ -31,19 +31,23 @@ esac
 numbers="$(show_menu | awk '/^[[:space:]]+[0-9]+\./ {number=$1; sub(/\.$/, "", number); print number}')"
 [[ "$numbers" == "$(printf '%s\n' {1..30} 00)" ]]
 
-# 安装与卸载不允许因为重排而反向分派；命令行旧数字仍保持旧语义。
+# 安装与卸载不允许因为重排而反向分派；命令行不再接受旧数字参数。
 install_self() { say install-self; }; uninstall_node() { say uninstall; }
-show_node() { say show; }; website_status() { say website; }; security_apply() { say security-apply; }
+show_command() { say show; }; website_status() { say website; }; security_apply() { say security-apply; }
 address_node() { say addr; }; refresh_ip() { say refresh-ip; }
+panel_menu() { say panel; }; handoff_node() { say handoff; }; takeback_node() { say takeback; }
 website_random() { say website-random; }
 cert_command() { say "cert-$1"; }
 transport_command() { say "transport-${1:-menu}"; }
 [[ "$(menu_action 2)" == install-self && "$(menu_action 26)" == uninstall ]]
 [[ "$(menu_action 18)" == website ]]
 [[ "$(menu_action 12)" == addr && "$(main addr ip)" == addr ]]
-[[ "$(main 12 2>/dev/null)" == refresh-ip ]]
-[[ "$(main 2 2>/dev/null)" == uninstall && "$(main 20 2>/dev/null)" == install-self ]]
-[[ "$(main 27 2>/dev/null)" == security-apply ]]
+# 旧数字参数与 refresh-ip 别名已删除：一律显示帮助并返回 2，不能执行任何操作。
+for legacy in 2 12 20 27 refresh-ip fallback-limit; do
+    rc=0; output="$(main "$legacy" 2>&1)" || rc=$?
+    [[ "$rc" == 2 ]] && ! grep -qxE 'uninstall|install-self|refresh-ip|security-apply' <<< "$output" || { echo "应拒绝：$legacy"; exit 1; }
+done
+[[ "$(menu_action 23)" == panel && "$(main handoff)" == handoff && "$(main takeback)" == takeback ]]
 [[ "$(menu_action 24)" == security-apply && "$(menu_action 27)" == website-random ]]
 [[ "$(main website-random)" == website-random ]]
 [[ "$(menu_action 28)" == cert-token && "$(main cert token)" == cert-token ]]
@@ -75,4 +79,4 @@ output="$(printf '28\n\n00\n' | script -q -e -c "$child_command" /dev/null)"
 printf -v child_command 'bash %q --child-transport' "$ROOT/tests/menu.bash"
 output="$(printf '29\n\n00\n' | script -q -e -c "$child_command" /dev/null)"
 [[ "$output" == *'TEST: transport'* && "$output" == *'按回车返回主菜单'* ]]
-printf '连续菜单、安装/卸载分派、终端输入与历史数字命令兼容通过\n'
+printf '连续菜单、安装/卸载分派、终端输入与旧数字命令拒绝通过\n'

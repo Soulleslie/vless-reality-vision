@@ -48,19 +48,9 @@ PUBLIC_KEY=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA; write_marker
 if (show_node >/dev/null 2>&1); then echo '不得把私钥作为公钥写入链接'; exit 1; fi
 [[ ! -e "$LINK_FILE" ]]
 PUBLIC_KEY=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB; write_marker
-self_http_check() { [[ "${FAIL_STAGE:-}" != post-http ]] || ! jq -e '.inbounds[0].streamSettings.realitySettings.limitFallbackUpload' "$CONFIG" >/dev/null; }
+self_http_check() { return 0; }
 self_client_probe() { return 0; }
 config_ok() { return 0; }
-fallback_capability() { [[ "${FAIL_STAGE:-}" != unsupported ]]; }
-fallback_apply on >/dev/null
-jq -e '.inbounds[0].streamSettings.realitySettings.limitFallbackUpload.bytesPerSec>0' "$CONFIG" >/dev/null
-fallback_apply off >/dev/null
-[[ "$(sha256sum "$CONFIG")" == "$original" ]]
-for FAIL_STAGE in unsupported post-http; do
-    if (fallback_apply on >/dev/null 2>&1); then echo "故障应回滚限速：$FAIL_STAGE"; exit 1; fi
-    [[ "$(sha256sum "$CONFIG")" == "$original" ]]
-done
-unset FAIL_STAGE
 CAA_CASE=allowed
 self_dns_query() {
     printf ';; status: NOERROR\n'

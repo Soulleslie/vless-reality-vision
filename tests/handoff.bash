@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# 面板托管：handoff 停用本脚本的 Xray 并阻止与面板冲突的操作；takeback 用已保存的可用配置收回。
+set -Eeuo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=/dev/null
+source <(sed '$d' "$ROOT/install.sh")
+APT_HISTORY=/nonexistent/vless-apt-history # 测试不得读取主机的 apt 历史。
+TEST_DIR="$(mktemp -d)"; trap 'rm -rf -- "$TEST_DIR"' EXIT
+CONFIG_DIR="$TEST_DIR/config"; CONFIG="$CONFIG_DIR/config.json"; MARKER="$CONFIG_DIR/.vless-reality-owned"
+LINK_FILE="$TEST_DIR/link.txt"; SELF_DIR="$TEST_DIR/no-self"; SHORTCUT="$TEST_DIR/shortcut"
+SCRIPT_PATH="$ROOT/install.sh"; JOB_LOG="$TEST_DIR/jobs"; STATE="$TEST_DIR/state"
+mkdir -p "$CONFIG_DIR" "$STATE"
+need_root() { :; }; chown() { :; }; port_free() { return 0; }; wait_service() { [[ ! -f "$STATE/start-fails" ]]; }
+config_mode_problem() { :; }
+# 状态存文件：部分被测函数在子 shell 中运行。
+flag() { [[ -f "$STATE/$1" ]]; }
+systemctl() {
+    local unit="${*: -1}"
+    case "$1" in
+        list-units) if flag agent; then printf 'mmw-agent.service loaded active running MMW Agent\n'; fi ;;
+        is-active) [[ "$unit" == xray ]] && flag xray-active ;;
+        is-enabled) [[ "$unit" == xray ]] && flag xray-enabled ;;
+        disable) rm -f "$STATE/xray-enabled"; [[ "$*" != *--now* ]] || rm -f "$STATE/xray-active" ;;
+        enable) touch "$STATE/xray-enabled" ;;
+        start|restart) flag start-fails || touch "$STATE/xray-active" ;;
+        stop) rm -f "$STATE/xray-active" ;;
+        show) printf '%s\n' 4242 ;;
+        *) return 1 ;;
+    esac
+}
+ss() {
+    if [[ "$*" == *-ltn* ]] && flag agent-port; then printf '%s\n' 'LISTEN 0 8192 *:443 *:* users:(("mmw-agent",pid=266031,fd=6))'; fi
+    return 0
+}
+test_xray() { case "$1" in uuid) printf '22222222-2222-4222-8222-222222222222\n' ;; run) return 0 ;; esac; }
+XRAY_BIN=test_xray
+systemd-run() { printf '%s\n' "$*" >> "$JOB_LOG"; return 0; }
+fixture() {
+    NODE_MODE=external; ADDR_MODE=auto; ADDR_DOMAIN=''; SERVER_IP=203.0.113.1; XHTTP_PATH=''
+    PORT=443; SNI=camouflage.example.net; NODE_NAME=Handoff-Test
+    PUBLIC_KEY=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB; SHORT_ID=0123456789abcdef
+    TFO_ENABLED=0; CLIENT_ENCRYPTION=none; VLESS_DECRYPTION=none
+    rm -f -- "$(good_config_file)" "$(handoff_file)" "$STATE"/*
+    write_config 00000000-0000-4000-8000-000000000000 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+    write_marker; show_node >/dev/null
+    touch "$STATE/xray-active" "$STATE/xray-enabled"
+    : > "$JOB_LOG"
+}
+# 面板接管后的配置：用户被换成面板用户、追加统计（与真实 VPS 观察一致）。
+panel_rewrite() {
+    jq '.inbounds[0].tag = "vless-443" | .stats = {}
+        | .inbounds[0].settings.clients = [{id: "33333333-3333-4333-8333-333333333333", email: "byleslieio__vless-443"}]' \
+        "$CONFIG" > "$CONFIG.new" && mv "$CONFIG.new" "$CONFIG"
+}
+confirm() { return 0; }
+
+# 1. 没有面板程序时拒绝托管，不做任何改动。
+fixture
+[[ "$( (handoff_node) 2>&1)" == *'未发现正在运行的面板'* ]]
+flag xray-active && flag xray-enabled && ! handoff_active || exit 1
+
+# 2. 托管：停用本脚本的 Xray（含开机自启），写入 600 托管记录，并先保存可用配置。
+touch "$STATE/agent"
+confirm() { return 1; }
+[[ "$(handoff_node 2>&1)" == *'已取消'* ]] && ! handoff_active || exit 1
+confirm() { return 0; }
+rm -f -- "$(good_config_file)"
+output="$(handoff_node 2>&1)"
+[[ "$output" == *'已交给面板托管'* && "$output" == *'面板尚未监听 TCP 443'* ]] || { printf '%s\n' "$output"; exit 1; }
+handoff_active && ! flag xray-active && ! flag xray-enabled || exit 1
+[[ "$(stat -c %a "$(handoff_file)")" == 600 && "$(sed -n 's/^manager=//p' "$(handoff_file)")" == mmw-agent ]]
+[[ -f "$(good_config_file)" ]]
+[[ "$(handoff_node 2>&1)" == *'已处于面板托管状态'* ]]
+
+# 3. 托管中的 status 与菜单状态：按面板运行显示，不报配置被改动等警告。
+touch "$STATE/agent-port"; panel_rewrite
+output="$(status_node 2>&1)"
+[[ "$output" == *'已交给面板托管（mmw-agent'* && "$output" == *'已停用且不开机自启'* && "$output" == *'由 mmw-agent(266031) 运行（面板节点）'* ]] || { printf '%s\n' "$output"; exit 1; }
+[[ "$output" != *'不是本脚本写入的内容'* && "$output" == *'面板的订阅'* ]] || { printf '%s\n' "$output"; exit 1; }
+touch "$STATE/xray-enabled"
+[[ "$(status_node 2>&1)" == *'可能与面板争抢端口'* ]]
+rm -f "$STATE/xray-enabled"
+[[ "$(menu_status 2>&1)" == *'已交给面板托管'* ]]
+
+# 4. 托管中：启动、重启、修改节点、链接与恢复配置一律拒绝，配置与链接不变；show 不输出旧链接。
+before="$(sha256sum "$CONFIG" "$MARKER" "$LINK_FILE")"
+for command in start_node restart_node 'port_node 8443' uuid_node rotate_keys_node 'tfo_node on' 'rename_node 新名称' \
+    'address_node ip' refresh_ip 'restore_config_node --yes' check_self 'update_node' 'transport_command xhttp' 'sni_node www.example.org'; do
+    # shellcheck disable=SC2086
+    output="$( (${command}) 2>&1)" && { echo "托管中应拒绝：$command"; exit 1; }
+    [[ "$output" == *'节点已交给面板托管'* ]] || { echo "$command：$output"; exit 1; }
+done
+[[ "$(sha256sum "$CONFIG" "$MARKER" "$LINK_FILE")" == "$before" && ! -s "$JOB_LOG" ]]
+! flag xray-active || exit 1
+output="$(show_command 2>&1)"
+[[ "$output" == *'链接已失效'* && "$output" != *'vless://'* ]] || { printf '%s\n' "$output"; exit 1; }
+# 停止仍允许（不会与面板冲突）。
+stop_node >/dev/null 2>&1
+
+# 5. 收回：面板仍占用端口时拒绝；没有可用配置时拒绝；两种情况都保持托管且不启动 Xray。
+[[ "$( (takeback_node --yes) 2>&1)" == *'仍由 mmw-agent(266031) 占用'* ]]
+rm -f "$STATE/agent-port"
+cp "$(good_config_file)" "$TEST_DIR/good.keep"; rm -f -- "$(good_config_file)"
+[[ "$( (takeback_node --yes) 2>&1)" == *'没有可用的已保存配置'* ]]
+handoff_active && ! flag xray-active || exit 1
+cp "$TEST_DIR/good.keep" "$(good_config_file)"; chmod 600 "$(good_config_file)"
+# 启动失败：恢复收回前的配置，保持托管并停用 Xray。
+panel_config="$(sha256sum "$CONFIG")"
+touch "$STATE/start-fails"
+[[ "$( (takeback_node --yes) 2>&1)" == *'收回失败'* ]]
+[[ "$(sha256sum "$CONFIG")" == "$panel_config" ]] && handoff_active && ! flag xray-enabled || exit 1
+rm -f "$STATE/start-fails"
+# 成功：恢复本脚本的用户（UUID 不变）、启用并启动 Xray、删除托管记录、输出链接。
+output="$(takeback_node --yes 2>&1)"
+[[ "$output" == *'已收回由本脚本管理'* && "$output" == *'vless://00000000-0000-4000-8000-000000000000@'* ]] || { printf '%s\n' "$output"; exit 1; }
+! handoff_active && flag xray-active && flag xray-enabled || exit 1
+[[ "$(config_uuid)" == 00000000-0000-4000-8000-000000000000 ]] && ! config_has_foreign "$CONFIG" || exit 1
+[[ -z "$(find "$CONFIG_DIR" -name '.change-backup.*' -o -name '.handoff.*')" ]]
+[[ "$(takeback_node 2>&1)" == *'无需收回'* ]]
+# 收回后恢复正常管理。
+[[ "$(show_command 2>&1)" == *'vless://'* ]]
+printf '面板托管：拒绝条件、停用与记录、托管状态显示、冲突操作拦截、收回的拒绝/回滚/成功测试通过\n'
