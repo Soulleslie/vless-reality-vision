@@ -86,8 +86,6 @@ systemctl() {
         *) return 1 ;;
     esac
 }
-# 用较低的测试阈值实测限速，生产命令使用独立随机的温和阈值。
-fallback_limits_json() { printf '%s\n' '{"upload":{"afterBytes":4096,"bytesPerSec":65536,"burstBytesPerSec":65536},"download":{"afterBytes":4096,"bytesPerSec":65536,"burstBytesPerSec":65536}}'; }
 mkdir -p "$TEST_DIR/origin"; chmod 755 "$TEST_DIR" "$TEST_DIR/origin"
 printf 'proxy transport reached\n' > "$TEST_DIR/origin/index.html"
 python3 -m http.server 18080 --bind 0.0.0.0 --directory "$TEST_DIR/origin" > "$TEST_DIR/origin.log" 2>&1 & http_pid=$!
@@ -214,15 +212,7 @@ for mode in off native xorpub random; do
         security_apply > "$TEST_DIR/security-apply.log" 2>&1 || { cat "$TEST_DIR/security-apply.log"; exit 1; }
         [[ "$(sha256sum "$CONFIG")" == "$digest" ]]
     fi
-    fallback_apply on > "$TEST_DIR/limit.log" 2>&1 || { cat "$TEST_DIR/limit.log"; exit 1; }
     self_authority_check "$SNI" 443 "$container_ip"
-    if [[ "$mode" == off ]]; then
-        head -c 262144 /dev/zero > "$SELF_WEB/payload.bin"; chmod 644 "$SELF_WEB/payload.bin"
-        elapsed="$(command curl --noproxy '*' -fsS --resolve "$SNI:443:$container_ip" -o /dev/null -w '%{time_total}' "https://$SNI/payload.bin")"
-        awk -v t="$elapsed" 'BEGIN {exit !(t>1)}' || { echo '回落限速未产生预期效果'; exit 1; }
-        rm "$SELF_WEB/payload.bin"
-    fi
-    fallback_apply off > "$TEST_DIR/limit.log" 2>&1 || { cat "$TEST_DIR/limit.log"; exit 1; }
     if [[ "$mode" == off ]]; then
         # 仅 DNS/账户与系统调度是替身；权限、进程 UID、TLS、Host、正负向代理请求均真实执行。
         (

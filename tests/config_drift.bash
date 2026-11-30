@@ -147,7 +147,7 @@ MANAGERS=''
 
 # 9. 端口监听核对占用者（数据取自真实 VPS 的 ss 输出）。
 LISTENER=''
-ss() { [[ "$*" == *-ltnp* ]] && printf '%s\n' "$LISTENER"; return 0; }
+ss() { [[ "$*" == *-ltn* && -n "$LISTENER" ]] && printf '%s\n' "$LISTENER"; return 0; }
 MAIN_PID=253588
 LISTENER='LISTEN 0 8192 *:443 *:* users:(("xray",pid=253588,fd=3))'
 [[ "$(port_listener_report 2>&1)" == *'端口监听：正常（本脚本的 Xray）'* ]]
@@ -155,7 +155,7 @@ LISTENER='LISTEN 0 8192 *:443 *:* users:(("xray",pid=253588,fd=3))'
 MAIN_PID=0
 LISTENER='LISTEN 0 8192 *:443 *:* users:(("mmw-agent",pid=266031,fd=6))'
 output="$(port_listener_report 2>&1)"
-[[ "$output" == *'由 mmw-agent(266031) 占用，不是本脚本的 Xray'* && "$output" == *'systemctl disable xray'* && "$output" != *'正常'* ]] || { printf '%s\n' "$output"; exit 1; }
+[[ "$output" == *'由 mmw-agent(266031) 占用，不是本脚本的 Xray'* && "$output" == *'handoff'* && "$output" != *'正常'* ]] || { printf '%s\n' "$output"; exit 1; }
 # 其他程序占用：只报告占用者，不给面板提示。
 LISTENER='LISTEN 0 511 *:443 *:* users:(("nginx",pid=10,fd=5),("nginx",pid=11,fd=5))'
 output="$(port_listener_report 2>&1)"

@@ -6,13 +6,10 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION='2.7.7'
+SCRIPT_VERSION='2.8.0'
 SCRIPT_PATH="${BASH_SOURCE[0]}"
 XRAY_API='https://api.github.com/repos/XTLS/Xray-core/releases'
 XRAY_BIN='/usr/local/bin/xray'
-CHECKER_BIN='/usr/local/bin/reality-checker'
-CHECKER_MARKER='/usr/local/bin/.vless-reality-checker-owned'
-CHECKER_TAG='# vless-reality-setup: RealityChecker'
 CONFIG_DIR='/usr/local/etc/xray'
 CONFIG='/usr/local/etc/xray/config.json'
 MARKER='/usr/local/etc/xray/.vless-reality-owned'
@@ -613,36 +610,6 @@ download_verified_release() {
         || fail '安装包 SHA-256 与 GitHub 官方发布信息不一致，已停止。'
 }
 
-# 仅保留旧版本 RealityChecker 的归属检查和卸载清理。
-checker_marker_is_ours() {
-    [[ -f "$CHECKER_MARKER" && ! -L "$CHECKER_MARKER" ]] \
-        && [[ "$(sed -n '1p' "$CHECKER_MARKER")" == "$CHECKER_TAG" ]] \
-        && [[ "$(sed -n '2p' "$CHECKER_MARKER")" =~ ^version=v[0-9]+[.][0-9]+[.][0-9]+$ ]] \
-        && [[ "$(sed -n '3p' "$CHECKER_MARKER")" =~ ^sha256=[0-9a-f]{64}$ ]]
-}
-checker_binary_is_ours() {
-    local expected actual
-    checker_marker_is_ours || return 1
-    [[ -f "$CHECKER_BIN" && ! -L "$CHECKER_BIN" ]] || return 1
-    expected="$(sed -n '3s/^sha256=//p' "$CHECKER_MARKER")"
-    actual="$(sha256sum -- "$CHECKER_BIN" | awk '{print $1}')" || return 1
-    [[ "$actual" == "$expected" ]]
-}
-checker_cleanup_preflight() {
-    checker_marker_is_ours || return 0
-    if [[ -e "$CHECKER_BIN" || -L "$CHECKER_BIN" ]]; then
-        checker_binary_is_ours || { warn 'RealityChecker 文件与安装记录不符；已保留，请先检查。' >&2; return 1; }
-    fi
-}
-remove_checker() {
-    checker_cleanup_preflight || return 1
-    checker_marker_is_ours || return 0
-    if [[ -e "$CHECKER_BIN" || -L "$CHECKER_BIN" ]]; then
-        rm -f -- "$CHECKER_BIN" || return 1
-    fi
-    rm -f -- "$CHECKER_MARKER" || return 1
-    [[ ! -e "$CHECKER_BIN" && ! -L "$CHECKER_BIN" && ! -e "$CHECKER_MARKER" ]] || return 1
-}
 installed_version() {
     if [[ -x "$XRAY_BIN" ]]; then
         "$XRAY_BIN" version 2>/dev/null | awk 'NR == 1 {print $2}'
@@ -933,9 +900,6 @@ config_ok() {
     local file="${1:-$CONFIG}"
     if [[ "$NODE_MODE" == self ]]; then
         self_config_policy "$file" "$SNI" || return 1
-        if jq -e '.. | objects | select(has("limitFallbackUpload") or has("limitFallbackDownload"))' "$file" >/dev/null; then
-            fallback_capability "$file" "$XRAY_BIN" || return 1
-        fi
     fi
     "$XRAY_BIN" run -test -config "$file" >/dev/null 2>&1
 }
@@ -1035,10 +999,9 @@ config_drift_report() {
 }
 # 端口监听：核对监听者是否为本脚本的 Xray（xray.service 的主进程），否则写明占用者。
 port_listener_report() {
-    local line names main_pid name managed=0
-    line="$(ss -H -ltnp "sport = :$PORT" 2>/dev/null)"
-    if [[ -z "$line" ]]; then warn "端口监听：TCP $PORT 无程序监听"; return 0; fi
-    names="$(grep -oE '\("[^"]+",pid=[0-9]+' <<< "$line" | sed -E 's/^\("([^"]+)",pid=([0-9]+)$/\1(\2)/' | sort -u | tr '\n' ' ')"
+    local names main_pid name managed=0
+    if [[ -z "$(ss -H -ltn "sport = :$PORT" 2>/dev/null)" ]]; then warn "端口监听：TCP $PORT 无程序监听"; return 0; fi
+    names="$(port_listener_names)"
     if [[ -z "$names" ]]; then ok '端口监听：正常'; return 0; fi
     main_pid="$(systemctl show -p MainPID --value xray 2>/dev/null)" || main_pid=''
     if [[ "$names" =~ ^xray\(([0-9]+)\)\ $ && "${BASH_REMATCH[1]}" == "$main_pid" ]]; then
@@ -1051,14 +1014,152 @@ port_listener_report() {
     done
     if (( managed )); then
         say '  节点当前由面板等管理程序运行（如 mmw-agent 的内联 Xray），本脚本的 Xray 不在服务。'
-        say "  已交给面板管理时这是预期状态：请执行 systemctl disable xray，并只在面板中修改节点；客户端使用面板的订阅。"
+        say "  若已决定交给面板管理，请运行 $(cmd_name) handoff：停用本脚本的 Xray，并按托管模式显示状态。"
     fi
+}
+# 面板托管：节点交给面板（如 mmw-agent 的内联 Xray）运行时，本脚本的 Xray 保持停用，
+# 不再启动、修改节点或输出已失效的链接；网站、证书和卸载照常。takeback 收回管理。
+handoff_file() { printf '%s/.vless-reality-handoff' "$CONFIG_DIR"; }
+handoff_active() { [[ -f "$(handoff_file)" && ! -L "$(handoff_file)" ]]; }
+handoff_guard() {
+    handoff_active || return 0
+    fail "节点已交给面板托管：$1会与面板冲突，已拒绝。节点请在面板中修改，客户端使用面板的订阅；如需收回由本脚本管理，先在面板中删除这台服务器（或改回外置 Xray），再运行 $(cmd_name) takeback。"
+}
+# 监听端口的进程，格式为“名称(PID) ”；读不到进程信息时为空。
+port_listener_names() {
+    ss -H -ltnp "sport = :$PORT" 2>/dev/null | grep -oE '\("[^"]+",pid=[0-9]+' \
+        | sed -E 's/^\("([^"]+)",pid=([0-9]+)$/\1(\2)/' | sort -u | tr '\n' ' ' || true
+}
+names_are_managers() {
+    local name
+    [[ -n "$1" ]] || return 1
+    for name in $1; do
+        grep -qiE "$XRAY_MANAGER_PATTERN" <<< "${name%%(*}" || return 1
+    done
+}
+handoff_status() {
+    local manager since names
+    manager="$(sed -n 's/^manager=//p' "$(handoff_file)")"
+    since="$(sed -n 's/^time=//p' "$(handoff_file)")"
+    ok "节点状态：已交给面板托管（${manager:-面板}，${since:-时间未知} 起）"
+    if ! systemctl is-active --quiet xray && ! systemctl is-enabled --quiet xray 2>/dev/null; then
+        ok '本脚本的 Xray：已停用且不开机自启（托管中，正常）'
+    else
+        warn "本脚本的 Xray 正在运行或会开机自启，可能与面板争抢端口：请执行 systemctl disable --now xray"
+    fi
+    names="$(port_listener_names)"
+    if names_are_managers "$names"; then
+        ok "端口监听：TCP $PORT 由 ${names% } 运行（面板节点）"
+    elif [[ -z "$(ss -H -ltn "sport = :$PORT" 2>/dev/null)" ]]; then
+        warn "端口监听：TCP $PORT 无程序监听，面板节点可能没有运行"
+    else
+        warn "端口监听：TCP $PORT 由 ${names:-未知程序 }占用，不是面板程序"
+    fi
+    if [[ -z "$(other_xray_managers)" ]]; then warn '未发现正在运行的面板程序：节点可能不可用。'; fi
+    say "REALITY SNI：${SNI}:443"
+    if [[ "$NODE_MODE" == self ]]; then
+        if self_tls_check "$SNI" 127.0.0.1:8443; then ok '本地网站：TLS 1.3 / X25519 / H2 正常（面板节点的伪装目标）'; else warn '本地网站验证失败：面板节点的伪装可能受影响'; fi
+        cert_status
+    fi
+    say '客户端请使用面板的订阅；本脚本保存的链接已失效。'
+}
+handoff_node() {
+    need_root
+    [[ $# == 0 || ( $# == 1 && "$1" == --yes ) ]] || fail "用法：$(cmd_name) handoff [--yes]"
+    if transport_pending; then transport_pending_message; return 3; fi
+    self_operation_lock
+    load_metadata
+    if handoff_active; then ok '节点已处于面板托管状态。'; handoff_status; return 0; fi
+    local managers names tmp
+    managers="$(other_xray_managers)"
+    [[ -n "$managers" ]] || fail '未发现正在运行的面板等 Xray 管理程序：请先在面板中接入这台服务器并切换为内联 Xray，再运行 handoff。'
+    say "将把节点交给面板（${managers% }）托管："
+    say '  - 停止本脚本的 Xray 并取消开机自启，避免与面板争抢端口；'
+    say '  - 之后本脚本不再启动或修改节点，show 不再输出链接，客户端改用面板的订阅；'
+    say '  - 网站与证书仍由本脚本维护；随时可用 takeback 收回。'
+    if [[ "${1:-}" != --yes ]]; then
+        confirm '确定交给面板托管？[y/N]：' || { say '已取消，未做任何修改。'; return 0; }
+    fi
+    # 托管前保存可用配置，供 takeback 恢复本脚本的节点（UUID/密钥不变）。
+    save_good_config || warn '当前配置无法保存为可用配置；之后收回管理可能需要重新安装节点。'
+    systemctl disable --now xray >/dev/null 2>&1 || fail '停用本脚本的 Xray 失败，未进入托管。'
+    tmp="$(mktemp "$CONFIG_DIR/.handoff.XXXXXX")" || fail '无法写入托管记录。'
+    if ! printf 'vless-reality-handoff-v1\nmanager=%s\ntime=%s\n' "${managers% }" "$(date '+%F %T')" > "$tmp" \
+        || ! chmod 600 "$tmp" || ! mv -f -- "$tmp" "$(handoff_file)"; then
+        rm -f -- "$tmp"
+        fail '无法写入托管记录；本脚本的 Xray 已停用，可运行 vless-reality start 恢复。'
+    fi
+    ok '已交给面板托管。'
+    names="$(port_listener_names)"
+    names_are_managers "$names" || warn "面板尚未监听 TCP $PORT：请确认面板已切换为内联 Xray。"
+}
+takeback_node() {
+    need_root
+    [[ $# == 0 || ( $# == 1 && "$1" == --yes ) ]] || fail "用法：$(cmd_name) takeback [--yes]"
+    self_operation_lock
+    load_metadata
+    handoff_active || { ok '节点不在面板托管状态，无需收回。'; return 0; }
+    local names good backup managers
+    names="$(port_listener_names)"
+    if [[ -n "$names" || -n "$(ss -H -ltn "sport = :$PORT" 2>/dev/null)" ]]; then
+        fail "TCP $PORT 仍由 ${names:-其他程序 }占用：请先在面板中删除这台服务器（或改回外置 Xray），再运行 takeback。"
+    fi
+    good="$(good_config_file)"
+    if [[ ! -f "$good" || -L "$good" || -n "$(config_integrity_problems "$good" nogood)" ]] || ! config_ok "$good"; then
+        fail '没有可用的已保存配置，无法收回：请卸载后重新安装节点（会生成新的 UUID 和密钥，客户端需重新导入）。'
+    fi
+    managers="$(other_xray_managers)"
+    if [[ -n "$managers" ]]; then
+        warn "面板程序仍在运行：${managers% }。即使已改回外置模式，它仍可能改写配置；建议在面板中删除这台服务器。"
+    fi
+    say '将用最近一次确认可用的配置恢复本脚本的节点并启动 Xray（UUID、密钥不变），之后客户端改用本脚本的链接。'
+    if [[ "${1:-}" != --yes ]]; then
+        confirm '确定收回管理？[y/N]：' || { say '已取消，未做任何修改。'; return 0; }
+    fi
+    backup="$(mktemp -d "$CONFIG_DIR/.change-backup.XXXXXX")" || fail '无法创建配置备份，未修改。'
+    backup_state "$backup" || { rm -rf -- "$backup"; fail '备份节点配置失败，未修改。'; }
+    if ! install_good_config || ! config_ok || ! systemctl enable xray >/dev/null 2>&1 \
+        || ! systemctl start xray || ! wait_service 10; then
+        systemctl disable --now xray >/dev/null 2>&1 || true
+        restore_state "$backup" 0 || fail "恢复失败，备份保留在 $backup；请检查后重试。"
+        rm -rf -- "$backup"
+        fail '收回失败：本脚本的 Xray 未能正常启动，已恢复原配置并保持托管状态。'
+    fi
+    rm -rf -- "$backup"
+    rm -f -- "$(handoff_file)" || fail '删除托管记录失败。'
+    show_node
+    ok '已收回由本脚本管理；客户端请重新导入上面的链接。'
+}
+show_command() {
+    need_root
+    load_metadata
+    if handoff_active; then
+        warn '节点已交给面板托管：本脚本保存的链接已失效，请使用面板的订阅。'
+        return 0
+    fi
+    show_node
+}
+panel_menu() {
+    need_root
+    load_metadata
+    local answer
+    if handoff_active; then handoff_status; else say '节点当前由本脚本管理。'; fi
+    say '  1. 交给面板托管（handoff）'
+    say '  2. 收回由本脚本管理（takeback）'
+    say ' 00. 返回'
+    read -r -p '请选择 [1-2，回车返回]：' answer || return 0
+    case "$answer" in
+        1) handoff_node ;;
+        2) takeback_node ;;
+        *) return 0 ;;
+    esac
 }
 # 恢复最近一次确认可用的配置：前台检查与确认，后台任务按原事务写入、检查、重启，失败回滚。
 restore_config_node() {
     need_root
     [[ $# == 0 || ( $# == 1 && "$1" == --yes ) ]] || fail "用法：$(cmd_name) restore-config [--yes]"
     load_metadata
+    handoff_guard '恢复本脚本的配置'
     local good managers unit=vless-reality-restore
     good="$(good_config_file)"
     [[ -f "$good" && ! -L "$good" ]] || fail '尚未保存可用配置：本脚本成功修改节点，或运行 status / show 时会自动保存。'
@@ -1192,7 +1293,7 @@ clean_config_residue() (
             rmdir -- "$backup" || return 1
         fi
     done
-    for entry in "$CONFIG_DIR"/.config.json.?????? "$CONFIG_DIR"/.private.?????? "$CONFIG_DIR"/.packages.?????? "$CONFIG_DIR"/.good.??????; do
+    for entry in "$CONFIG_DIR"/.config.json.?????? "$CONFIG_DIR"/.private.?????? "$CONFIG_DIR"/.packages.?????? "$CONFIG_DIR"/.good.?????? "$CONFIG_DIR"/.handoff.??????; do
         [[ -f "$entry" && ! -L "$entry" ]] || continue
         [[ "$(stat -c %u -- "$entry")" == "$EUID" ]] || { warn "临时配置不属于当前用户，已保留：$entry" >&2; continue; }
         rm -f -- "$entry" || return 1
@@ -1200,42 +1301,6 @@ clean_config_residue() (
     for entry in "$CONFIG_DIR"/.marker.??????; do
         [[ -f "$entry" && ! -L "$entry" ]] || continue
         rm -f -- "$entry" || return 1
-    done
-)
-# 清理 RealityChecker 安装中断留下的、带有脚本标记的暂存目录。
-clean_checker_stage() (
-    local dir entry owner file unknown
-    shopt -s nullglob dotglob
-    for dir in "${CHECKER_BIN%/*}"/.vless-reality-checker-stage.?????? \
-        /tmp/vless-reality-checker-csv.??????; do
-        [[ -d "$dir" && ! -L "$dir" ]] || continue
-        owner="$(stat -c %u -- "$dir")" || return 1
-        [[ "$owner" == "$EUID" ]] || { warn "暂存目录不属于当前用户，已保留：$dir" >&2; continue; }
-        if [[ ! -f "$dir/.vless-reality-owned" || -L "$dir/.vless-reality-owned" \
-            || "$(< "$dir/.vless-reality-owned")" != vless-reality-setup ]]; then
-            warn "暂存目录没有本脚本的标记，已保留：$dir" >&2
-            continue
-        fi
-        unknown=0
-        for entry in "$dir"/*; do
-            case "${entry##*/}" in
-                .vless-reality-owned) ;;
-                release.json|reality-checker.zip|reality-checker|receipt|normalized.csv)
-                    [[ -f "$entry" && ! -L "$entry" ]] || unknown=1 ;;
-                *) unknown=1 ;;
-            esac
-        done
-        if (( unknown )); then
-            warn "暂存目录含有其他文件，已保留：$dir" >&2
-            continue
-        fi
-        for file in release.json reality-checker.zip reality-checker receipt normalized.csv; do
-            entry="$dir/$file"
-            [[ -f "$entry" && ! -L "$entry" ]] || continue
-            rm -f -- "$entry" || return 1
-        done
-        rm -f -- "$dir/.vless-reality-owned" || return 1
-        rmdir -- "$dir" || return 1
     done
 )
 # 清理被中断的链接写入或程序升级留下的、当前用户创建的临时文件。
@@ -1285,7 +1350,6 @@ clean_runtime_residue() (
         rm -f -- "$dir/.vless-reality-owned" || return 1
         rmdir -- "$dir" 2>/dev/null || warn "临时目录含有其他文件，已保留：$dir" >&2
     done
-    clean_checker_stage
 )
 finish_install() {
     local result=$? cleanup_ok=1
@@ -1610,6 +1674,7 @@ status_node() {
     need_root
     if transport_pending; then transport_pending_message; return 3; fi
     load_metadata
+    if handoff_active; then handoff_status; return 0; fi
     local state current_ip version flow server_enc enc_mode transport
     state="$(systemctl is-active xray 2>/dev/null || true)"
     version="$(installed_version)"
@@ -1644,9 +1709,9 @@ status_node() {
     current_ip="$(public_ipv4 || true)"
     if [[ -n "$current_ip" && "$current_ip" != "$SERVER_IP" ]]; then
         if [[ "$(client_address_mode)" == ip ]]; then
-            warn "公网 IPv4 已变化：当前 $current_ip，链接中仍为 $SERVER_IP；请运行 $(cmd_name) refresh-ip 并重新导入链接。"
+            warn "公网 IPv4 已变化：当前 $current_ip，链接中仍为 $SERVER_IP；请运行 $(cmd_name) addr refresh 并重新导入链接。"
         else
-            warn "公网 IPv4 已变化为 $current_ip；请核对连接域名的 A 记录，再运行 $(cmd_name) refresh-ip 更新缓存，连接地址仍保留域名。"
+            warn "公网 IPv4 已变化为 $current_ip；请核对连接域名的 A 记录，再运行 $(cmd_name) addr refresh 更新缓存，连接地址仍保留域名。"
         fi
     fi
     if [[ "$NODE_MODE" == self ]]; then
@@ -1922,6 +1987,7 @@ run_node_job() {
     shift 2
     # 传输切换的恢复任务本身用于处理未完成记录，其余任务须等待恢复完成。
     if transport_pending && [[ "$1" != __transport-recover ]]; then transport_pending_message; return 3; fi
+    [[ "$1" == __transport-recover ]] || handoff_guard '修改节点'
     need_command systemd-run
     script_path="$(readlink -f -- "$SCRIPT_PATH")" || fail '无法找到当前管理脚本。'
     [[ -f "$script_path" && -r "$script_path" ]] || fail '当前管理脚本不是可读取的普通文件。'
@@ -1956,6 +2022,7 @@ transport_command() {
             say "当前传输：XHTTP + REALITY（auto，路径 $path）"
         fi
         if [[ "$action" == status || ! -t 0 ]]; then return 0; fi
+        handoff_guard '切换节点传输'
         read -r -p '切换传输 [tcp / xhttp / 回车取消]：' action || return 0
         [[ -n "$action" ]] || return 0
     fi
@@ -2035,6 +2102,7 @@ tfo_node() {
     need_root
     [[ $# -le 1 ]] || fail "用法：$(cmd_name) tfo [on|off]"
     load_metadata
+    handoff_guard '修改节点'
     local action="${1:-}" unit=vless-reality-tfo
     if [[ -z "$action" ]]; then
         if config_tfo_enabled && kernel_tfo_server; then
@@ -2119,6 +2187,7 @@ vlessenc_node() {
     need_root
     [[ $# -le 2 ]] || fail "用法：$(cmd_name) vlessenc on [native|xorpub|random] 或 vlessenc off"
     load_metadata
+    handoff_guard '修改节点'
     local action="${1:-}" mode="${2:-}" current_mode='' answer server_enc unit='vless-reality-enc'
     server_enc="$(config_decryption)" \
         || fail '无法读取服务端 VLESS Encryption 状态。'
@@ -2267,6 +2336,7 @@ port_node() {
     need_root
     [[ $# -le 1 ]] || fail "用法：$(cmd_name) port [新端口]"
     load_metadata
+    handoff_guard '修改节点'
     local port old_port="$PORT" unit=vless-reality-port
     read_new_port "${1:-}"
     port="$NEW_PORT"
@@ -2280,6 +2350,7 @@ sni_node() {
     need_root
     [[ $# -le 1 ]] || fail "用法：$(cmd_name) sni [新域名|auto]"
     load_metadata
+    handoff_guard '修改节点'
     if [[ "$NODE_MODE" == self ]]; then change_self_domain "$@"; return; fi
     local new unit=vless-reality-sni
     # 自动优选在前台测速并显示结果，后台任务只提交已选定的域名。
@@ -2294,6 +2365,7 @@ sni_node() {
 uuid_node() {
     need_root
     load_metadata
+    handoff_guard '修改节点'
     local old unit=vless-reality-uuid
     old="$(config_uuid)" || fail '无法从配置读取当前 UUID。'
     run_node_job "$unit" "$NODE_JOB_NOTE" __uuid-apply || node_job_failed "$unit" "$?"
@@ -2304,6 +2376,7 @@ uuid_node() {
 rotate_keys_node() {
     need_root
     load_metadata
+    handoff_guard '修改节点'
     local old="$PUBLIC_KEY" unit=vless-reality-keys
     run_node_job "$unit" "$NODE_JOB_NOTE" __keys-apply || node_job_failed "$unit" "$?"
     load_metadata
@@ -2315,6 +2388,7 @@ update_node() {
     need_root
     [[ $# -le 1 ]] || fail "用法：$(cmd_name) update [版本，如 v26.1.18]"
     load_metadata
+    handoff_guard '修改节点'
     local before after target='' unit=vless-reality-update
     before="$(installed_version)"
     if [[ -n "${1:-}" && "$1" != latest ]]; then
@@ -2341,6 +2415,7 @@ update_node() {
 update_menu() {
     need_root
     load_metadata
+    handoff_guard '修改节点'
     local answer
     say "当前 Xray 版本：$(installed_version || true)"
     say '可用版本见 https://github.com/XTLS/Xray-core/releases（只接受正式稳定版）。'
@@ -2390,6 +2465,7 @@ rename_node() {
     self_operation_lock
     [[ $# -le 1 ]] || fail "用法：$(cmd_name) rename [新名称]"
     load_metadata
+    handoff_guard '修改本脚本的链接'
     local new="${1:-}"
     if [[ -z "$new" ]]; then
         [[ -t 0 ]] || fail '非交互运行时请指定新名称。'
@@ -2431,8 +2507,9 @@ commit_address_change() (
 )
 address_node() (
     need_root
-    [[ $# -le 2 ]] || fail "用法：$(cmd_name) addr [ip|domain [连接域名]]"
+    [[ $# -le 2 ]] || fail "用法：$(cmd_name) addr [ip|domain [连接域名]|refresh]"
     load_metadata
+    handoff_guard '修改本脚本的连接地址和链接'
     local action="${1:-}" domain="${2:-}" answer ip
     if [[ -z "$action" ]]; then
         client_address_status
@@ -2452,7 +2529,11 @@ address_node() (
         done
     fi
     action="${action,,}"
-    case "$action" in ip|domain) ;; *) fail "用法：$(cmd_name) addr [ip|domain [连接域名]]" ;; esac
+    if [[ "$action" == refresh ]]; then
+        [[ -z "$domain" ]] || fail "用法：$(cmd_name) addr refresh"
+        refresh_ip; return
+    fi
+    case "$action" in ip|domain) ;; *) fail "用法：$(cmd_name) addr [ip|domain [连接域名]|refresh]" ;; esac
     [[ "$action" != ip || -z "$domain" ]] || fail 'IP 模式会自动获取本机公网 IPv4，无需另填地址。'
     if [[ "$action" == domain && "$NODE_MODE" == external && -z "$domain" ]]; then
         domain="$ADDR_DOMAIN"
@@ -2487,6 +2568,7 @@ address_node() (
 )
 refresh_ip() (
     need_root; self_operation_lock; load_metadata
+    handoff_guard '刷新本脚本的链接'
     local ip
     ip="$(public_ipv4)" || fail '无法查询当前公网 IPv4。'
     valid_ipv4 "$ip" || fail '公网 IPv4 格式无效，未修改。'
@@ -2535,9 +2617,6 @@ update_xray() {
     chmod 755 "$candidate"
     if [[ "$NODE_MODE" == self ]]; then
         self_config_policy "$CONFIG" "$SNI" || fail '自有域名配置违反安全约束，未执行升级。'
-        if jq -e '.. | objects | select(has("limitFallbackUpload") or has("limitFallbackDownload"))' "$CONFIG" >/dev/null; then
-            fallback_capability "$CONFIG" "$candidate" || fail '新版核心无法确认支持当前回落限速，未升级。'
-        fi
     fi
     "$candidate" run -test -config "$CONFIG" >/dev/null || fail '新版 Xray 不接受当前配置，已停止升级。'
     backup="$TEMP_DIR/xray.old"
@@ -2567,6 +2646,7 @@ update_xray() {
 
 start_node() {
     need_root; self_operation_lock; load_metadata
+    handoff_guard '启动本脚本的 Xray '
     if systemctl is-active --quiet xray; then ok '服务已在运行。'; return 0; fi
     systemctl start xray || fail '启动失败，请查看日志。'
     wait_service 10 || fail '服务已启动但端口未正常监听，请查看日志。'
@@ -2581,6 +2661,7 @@ stop_node() {
 }
 restart_node() {
     need_root; self_operation_lock; load_metadata
+    handoff_guard '重启本脚本的 Xray '
     config_ok || fail '配置检查失败，未重启。'
     systemctl restart xray || fail '重启失败，请查看日志。'
     wait_service 10 || fail '重启后端口未正常监听，请查看日志。'
@@ -2697,7 +2778,7 @@ uninstall_node() {
             shortcut_is_ours || fail '快捷命令不属于本脚本，未删除。'
         fi
         if [[ ! -e "$MANAGER" && ! -e "$SHORTCUT" ]] \
-            && ! tfo_sysctl_is_ours && ! checker_marker_is_ours && [[ ! -e "$SELF_DIR" ]]; then
+            && ! tfo_sysctl_is_ours && [[ ! -e "$SELF_DIR" ]]; then
             fail '没有发现本脚本的残留文件。'
         fi
         local package_record
@@ -2705,9 +2786,7 @@ uninstall_node() {
         package_removal_notice "$package_record"
         confirm '节点记录已不存在，清理本脚本的残留入口、网站/证书和 TFO 设置？[y/N]：' \
             || { say '已取消清理。'; return 0; }
-        checker_cleanup_preflight || fail 'RealityChecker 程序已改变，未继续清理。'
         self_cleanup || fail '清理自有域名资源失败。'
-        remove_checker || fail '清理 RealityChecker 失败。'
         disable_kernel_tfo || fail '清理残留 TFO 设置失败。'
         clean_runtime_residue || fail '清理临时文件失败。'
         if shortcut_is_ours; then rm -f -- "$SHORTCUT" || fail '删除快捷命令失败。'; fi
@@ -2723,9 +2802,11 @@ uninstall_node() {
     local package_record
     package_record="$(load_package_record)"
     package_removal_notice "$package_record"
+    if handoff_active && [[ "$NODE_MODE" == self ]]; then
+        warn '节点已交给面板托管：面板节点通常以本脚本的网站（127.0.0.1:8443）为伪装目标、使用本脚本续期的证书，卸载后面板节点也会失效。'
+    fi
     uninstall_manager_choice || { say '已取消卸载。请先在面板中删除这台服务器，再运行卸载。'; return 0; }
     confirm '确定卸载节点并清理本脚本创建的全部文件？[y/N]：' || { say '已取消卸载。'; return 0; }
-    checker_cleanup_preflight || fail 'RealityChecker 程序已改变，未继续卸载。'
     local node_key=''
     if [[ -f "$CONFIG" ]]; then
         node_key="$(jq -r '[.inbounds[]? | select(.protocol == "vless") | .streamSettings.realitySettings.privateKey // empty][0] // empty' "$CONFIG" 2>/dev/null)" || node_key=''
@@ -2744,7 +2825,6 @@ uninstall_node() {
     systemctl is-active --quiet xray && fail 'Xray 仍在运行，未继续删除文件。'
     if systemctl is-failed --quiet xray; then systemctl reset-failed xray || fail '清理 Xray 失败状态未完成；保留文件以便重试。'; fi
     self_cleanup || fail '自有域名资源未清理；保留节点安装记录以便重试。'
-    remove_checker || fail '删除 RealityChecker 失败；保留节点安装记录以便重试。'
     disable_kernel_tfo || fail '恢复内核 TCP Fast Open 设置失败；保留节点文件以便重试。'
     rm -f -- "$SERVICE" || fail '删除 systemd 服务文件失败。'
     systemctl daemon-reload || fail '刷新 systemd 失败；保留安装记录以便重试。'
@@ -2763,13 +2843,12 @@ uninstall_node() {
     rm -f -- "$MANAGER" || fail '删除管理脚本失败。'
     [[ ! -e "$XRAY_BIN" && ! -e "$SERVICE" && ! -e "$CONFIG" \
         && ! -e "$LINK_FILE" ]] || fail '卸载后仍发现节点文件，请手动检查。'
-    checker_marker_is_ours && fail '卸载后仍发现本脚本的 RealityChecker。'
     tfo_sysctl_is_ours && fail '卸载后仍发现本脚本的 TFO 设置。'
     if getent passwd xray >/dev/null 2>&1 || getent group xray >/dev/null 2>&1 \
         || systemctl is-active --quiet xray; then
         fail '卸载后仍发现 xray 服务或专用账号，请手动检查。'
     fi
-    rm -f -- "$(package_record_file)" "$(good_config_file)" || fail '删除软件包记录或已保存的可用配置失败。'
+    rm -f -- "$(package_record_file)" "$(good_config_file)" "$(handoff_file)" || fail '删除软件包记录、已保存的可用配置或托管记录失败。'
     rm -f -- "$MARKER" || fail '删除安装记录失败。'
     if ! rmdir -- "$CONFIG_DIR" 2>/dev/null; then
         warn "$CONFIG_DIR 中还有其他程序的文件，已保留：$(find "$CONFIG_DIR" -mindepth 1 -maxdepth 1 -printf '%f ' 2>/dev/null)"
@@ -4058,6 +4137,7 @@ self_network_status() {
 }
 check_self() {
     need_root; self_operation_lock; load_metadata
+    handoff_guard '用本脚本的节点参数实测连接'
     [[ "$NODE_MODE" == self ]] || fail 'check-self 只用于自有域名模式。'
     local SELF_CHECK_FAILURES=0 ip external="${VLESS_EXTERNAL_CHECK:-}" public_result=failed external_result=unverified rc=0 result
     ip="$(public_ipv4)" || fail '无法确认当前公网 IPv4。'
@@ -4107,6 +4187,7 @@ check_self() {
 }
 change_self_domain() {
     local domain="${1:-}"
+    handoff_guard '更换自有域名（同时修改 Xray 配置）'
     if [[ -z "$domain" ]]; then
         [[ -t 0 ]] || fail '请指定新自有域名；不支持 auto。'
         self_prompt_domain || { say '已取消修改。'; return 0; }
@@ -4185,126 +4266,6 @@ self_domain_apply() (
     ok '自有域名的证书、Nginx、Xray 和客户端链接已同步修改。'
 )
 
-# 可选回落限速：用当前二进制的 typed 配置确认字段被识别，不能只依赖 JSON 容忍未知字段。
-fallback_capability() (
-    local file="$1" binary="${2:-$XRAY_BIN}" output
-    output="$(mktemp "$SELF_DIR/work/fallback-capability.XXXXXX")" || return 1
-    trap 'rm -f "$output"' EXIT
-    "$binary" convert pb -debug "$file" > "$output" 2>/dev/null || return 1
-    python3 - "$file" "$output" <<'PY_CAP'
-import json, re, sys
-try:
-    expected = json.load(open(sys.argv[1]))['inbounds'][0]['streamSettings']['realitySettings']
-    raw = open(sys.argv[2]).read()
-    # 某些版本在 JSON 前输出读取配置的日志；不把包含私钥的调试内容打印到终端。
-    match = re.search(r'(?m)^\{', raw)
-    if not match:
-        raise ValueError()
-    tree = json.JSONDecoder().raw_decode(raw[match.start():])[0]
-    def objects(value):
-        if isinstance(value, dict):
-            yield value
-            for child in value.values():
-                yield from objects(child)
-        elif isinstance(value, list):
-            for child in value:
-                yield from objects(child)
-    keys = ('limitFallbackUpload', 'limitFallbackDownload')
-    def same(obj):
-        for key in keys:
-            if key in expected:
-                if key not in obj or any(int(obj[key].get(f, 0)) != int(expected[key][f])
-                                         for f in ('afterBytes', 'bytesPerSec', 'burstBytesPerSec')):
-                    return False
-        return True
-    if not any(any(k in obj for k in keys) and same(obj) for obj in objects(tree)):
-        raise ValueError()
-except Exception:
-    sys.exit(1)
-PY_CAP
-)
-fallback_limits_json() {
-    python3 - <<'PY_LIMIT'
-import json, secrets
-# 每次显式开启时随机化，两个方向独立；不是全机/全用户总带宽限制。
-def limit():
-    rate = 524288 + secrets.randbelow(1572865)
-    return dict(afterBytes=8388608 + secrets.randbelow(8388609), bytesPerSec=rate,
-                burstBytesPerSec=rate + secrets.randbelow(rate + 1))
-print(json.dumps(dict(upload=limit(), download=limit())))
-PY_LIMIT
-}
-fallback_status() {
-    jq -r '.inbounds[0].streamSettings.realitySettings | if
-       ((.limitFallbackUpload.bytesPerSec // 0)>0 or (.limitFallbackDownload.bytesPerSec // 0)>0)
-       then "回落限速配置：已开启（仅未认证回落连接，按每连接计）\n上传：\(.limitFallbackUpload)\n下载：\(.limitFallbackDownload)"
-       else "回落限速配置：未开启（默认）" end' "$CONFIG"
-}
-fallback_apply() {
-    need_root; self_operation_lock; load_metadata
-    [[ "$NODE_MODE" == self && $# == 1 ]] || fail '回落限速仅用于自有域名模式。'
-    local action="$1" backup was_active=0 limits probe
-    case "$action" in on|off) ;; *) fail '用法：fallback-limit [status|on|off]' ;; esac
-    if [[ "$action" == on ]]; then
-        self_config_check || fail '当前自有域名配置不符合安全约束，未修改。'
-    else
-        self_config_policy "$CONFIG" "$SNI" || fail '当前配置违反安全约束，未修改。'
-    fi
-    if [[ "$action" == on ]] && jq -e '.inbounds[0].streamSettings.realitySettings |
-        (.limitFallbackUpload.bytesPerSec // 0)>0 and (.limitFallbackDownload.bytesPerSec // 0)>0' "$CONFIG" >/dev/null; then fallback_status; return 0; fi
-    if [[ "$action" == off ]] && ! jq -e '.inbounds[0].streamSettings.realitySettings | has("limitFallbackUpload") or has("limitFallbackDownload")' "$CONFIG" >/dev/null; then fallback_status; return 0; fi
-    self_http_check "$SNI" 127.0.0.1 443 || fail '修改前 HTTPS 基线未通过。'
-    self_client_probe "$SNI" 127.0.0.1 || fail '修改前合法节点基线未通过。'
-    backup="$(mktemp -d "$CONFIG_DIR/.change-backup.XXXXXX")" || fail '无法备份节点。'
-    backup_state "$backup" || fail '备份失败。'
-    if systemctl is-active --quiet xray; then was_active=1; fi
-    if [[ "$action" == on ]]; then
-        limits="$(fallback_limits_json)" || fail '无法生成随机限速参数。'
-        probe="$SELF_DIR/work/fallback-probe.json"
-        if ! jq --argjson v "$limits" '.inbounds[0].streamSettings.realitySettings +=
-            {limitFallbackUpload:$v.upload,limitFallbackDownload:$v.download}' "$CONFIG" > "$probe" \
-            || ! fallback_capability "$probe"; then
-            rm -f "$probe"; rm -rf "$backup"
-            fail '当前 Xray 无法确认支持回落限速；未修改配置。'
-        fi
-        rm -f "$probe"
-        if ! edit_config --argjson v "$limits" '.inbounds[0].streamSettings.realitySettings +=
-            {limitFallbackUpload:$v.upload,limitFallbackDownload:$v.download}'; then
-            rm -rf "$backup"; fail '未写入限速配置。'
-        fi
-    else
-        edit_config 'del(.inbounds[0].streamSettings.realitySettings.limitFallbackUpload,
-            .inbounds[0].streamSettings.realitySettings.limitFallbackDownload)' || { rm -rf "$backup"; fail '未关闭限速。'; }
-    fi
-    if config_ok && { (( was_active==0 )) || { systemctl restart xray && wait_service 10; }; } \
-        && self_http_check "$SNI" 127.0.0.1 443 && self_client_probe "$SNI" 127.0.0.1; then
-        rm -rf "$backup"; fallback_status; return 0
-    fi
-    restore_state "$backup" "$was_active" || fail "回滚失败，备份保留在 $backup。"
-    rm -rf "$backup"
-    fail '限速切换或切换后的 HTTPS/合法节点测试失败，已恢复原配置。'
-}
-fallback_command() {
-    need_root; load_metadata
-    [[ "$NODE_MODE" == self ]] || fail '此开关仅适用于自有域名模式。'
-    [[ $# -le 1 ]] || fail '用法：fallback-limit [status|on|off]'
-    local action="${1:-}"
-    if [[ -z "$action" ]]; then
-        fallback_status
-        [[ -t 0 ]] || return 0
-        read -r -p '回落限速 [on 开启 / off 关闭 / 回车不改]：' action || return 0
-        [[ -n "$action" ]] || return 0
-    fi
-    case "$action" in status) fallback_status; return ;; on|off) ;; *) fail '用法：fallback-limit [status|on|off]' ;; esac
-    if [[ "$action" == on ]]; then
-        warn '回落限速可能产生可识别的流量特征；仅限制每条未认证连接，不能阻止多连接攻击。默认关闭。'
-        warn '开启后使用随机阈值和速率；普通 HTTPS 网站也属于回落流量。'
-        if [[ -t 0 ]]; then confirm '确认开启？[y/N]：' || return 0; fi
-    fi
-    run_node_job vless-reality-fallback "$NODE_JOB_NOTE" __fallback-apply "$action" \
-        || fail '切换失败；查看 journalctl -u vless-reality-fallback。'
-    fallback_status
-}
 # 将前一开发版本的自有域名站点升级到本版本安全模板，不更换 UUID、密钥或证书。
 security_apply() (
     need_root; self_operation_lock; load_metadata
@@ -4517,6 +4478,7 @@ security_check() {
     [[ $# -le 1 ]] || fail '用法：security-check [--accept-dns]'
     self_operation_lock
     load_metadata
+    handoff_guard '用本脚本的节点参数做认证测试'
     [[ "$NODE_MODE" == self ]] || fail 'security-check 用于自有域名模式；普通模式仍可使用 status。'
     if [[ -n "${1:-}" ]]; then
         [[ "$1" == --accept-dns ]] || fail '用法：security-check [--accept-dns]'
@@ -4552,7 +4514,6 @@ security_check() {
         security_item '错误 REALITY Short ID 未获得代理访问（本机负向测试）' security_unauthorized bad-reality
         security_item '错误 REALITY 公钥未获得代理访问（本机负向测试）' security_unauthorized bad-public-key
     else warn '未验证：错误认证负向测试（合法基线失败，不能把网络失败算作安全通过）'; fi
-    fallback_status
     self_network_status
     security_bandwidth || warn '未验证：无法读取连接/带宽样本。'
     warn '未验证：注册商 MFA/Registrar Lock/自动续费、DNSSEC、DNS 修改提醒和 Token 最小权限须在账户面板确认。'
@@ -4580,9 +4541,8 @@ VLESS + REALITY + Vision 节点管理脚本 v${SCRIPT_VERSION}
   website-random               更换自有域名随机网页，保留节点信息且不重启服务
   security-check               检查自有域名认证、权限、DNS、TLS 和回落安全
   security-apply               更新自有域名 Nginx 安全配置，不更换网页
-  fallback-limit [status|on|off] 可选的回落限速（默认关闭）
   show                         显示 vless:// 导入链接
-  addr [ip|domain [连接域名]]   切换客户端连接地址（不修改 REALITY SNI）
+  addr [ip|domain [连接域名]|refresh]  切换客户端连接地址（不修改 REALITY SNI）；refresh 刷新公网 IPv4 并保持当前选择
   status                       查看服务、配置、端口和伪装站点状态
   transport [status|tcp|xhttp]  查看或切换 TCP + Vision / XHTTP 传输
   transport recover             恢复中断的传输切换
@@ -4594,12 +4554,13 @@ VLESS + REALITY + Vision 节点管理脚本 v${SCRIPT_VERSION}
   uuid                         重新生成 UUID
   rotate-keys                  轮换 REALITY 密钥和 Short ID
   rename [新名称]              修改节点名称
-  refresh-ip                   刷新公网 IPv4 缓存和链接，保持 IP/域名选择
   start|stop|restart           管理服务
   log [-f|行数]                查看日志
   update [版本]                升级 Xray-core 到最新稳定版，或切换到指定稳定版（可回退）
   self-update                  更新本管理脚本（不重启 Xray、不改节点）
   restore-config [--yes]       配置被其他程序改坏时，恢复最近一次确认可用的配置（UUID、密钥不变）
+  handoff [--yes]              节点交给面板（内联 Xray）托管：停用本脚本的 Xray，不再修改节点
+  takeback [--yes]             从面板收回：用已保存的可用配置恢复本脚本的节点并启动
   uninstall                    卸载并清理
   cleanup-packages             清理旧版本（≤2.7.0）卸载后遗留的、本脚本安装的软件包
 EOF
@@ -4608,6 +4569,7 @@ EOF
 menu_status() {
     if transport_pending; then transport_pending_message; return 0; fi
     if [[ ! -f "$MARKER" ]]; then say " 当前状态：${RED}● 未安装${RESET}"; return 0; fi
+    if handoff_active; then say " 当前状态：${GREEN}● 已交给面板托管${RESET}（节点由面板运行，客户端使用面板的订阅；23 可收回）"; return 0; fi
     if [[ ! -f "$CONFIG" ]]; then
         warn ' 当前状态：● 节点文件不完整；可选择 26 重试卸载'
         return 0
@@ -4665,7 +4627,7 @@ show_menu() {
     say ' 20. 测试证书自动续期'
     say ' 21. 一键检查自有域名配置'
     say ' 22. 自有域名安全检查'
-    say ' 23. 可选回落限速'
+    say ' 23. 面板托管（交给面板 / 收回管理）'
     say ' 24. 更新 Nginx 安全配置（原安全模板）'
     say '----------------------------------'
     say '【其他】'
@@ -4683,32 +4645,16 @@ show_menu() {
 menu_action() {
     case "$1" in
         1) install_node ;; 2) install_self ;;
-        3) show_node ;; 4) status_node ;;
+        3) show_command ;; 4) status_node ;;
         5) start_node ;; 6) stop_node ;; 7) restart_node ;;
         8) warn '操作后旧链接立即失效。'; uuid_node ;;
         9) warn '操作后旧链接立即失效。'; rotate_keys_node ;;
         10) port_node ;; 11) rename_node ;; 12) address_node ;; 13) update_menu ;;
         14) sni_node ;; 15) show_fastest_sni ;; 16) tfo_node ;; 17) vlessenc_node ;;
         18) website_status ;; 19) cert_command status ;; 20) cert_command renew-test ;;
-        21) check_self ;; 22) security_check ;; 23) fallback_command ;; 24) security_apply ;;
+        21) check_self ;; 22) security_check ;; 23) panel_menu ;; 24) security_apply ;;
         25) log_node ;; 26) uninstall_node ;; 27) website_random ;; 28) cert_command token ;;
         29) transport_command ;; 30) manager_update ;; *) return 2 ;;
-    esac
-}
-# 命令行历史数字参数保留原语义，避免旧自动化把卸载误解为安装等操作。
-# 新交互菜单仅由 menu_action 分派；非交互建议使用 install-self/show/uninstall 等命名命令。
-legacy_numeric_action() {
-    case "$1" in
-        1) install_node ;; 2) uninstall_node ;; 3) update_node ;;
-        4) start_node ;; 5) stop_node ;; 6) restart_node ;;
-        7) port_node ;; 8) sni_node ;;
-        9) warn '操作后旧链接立即失效。'; uuid_node ;;
-        10) warn '操作后旧链接立即失效。'; rotate_keys_node ;;
-        11) rename_node ;; 12) refresh_ip ;; 13) show_node ;;
-        14) status_node ;; 15) log_node ;; 16) show_fastest_sni ;;
-        17) tfo_node ;; 19) vlessenc_node ;;
-        20) install_self ;; 21) website_status ;; 22) cert_command status ;;
-        23) cert_command renew-test ;; 24) check_self ;; 25) security_check ;; 26) fallback_command ;; 27) security_apply ;; *) return 2 ;;
     esac
 }
 interactive_menu() {
@@ -4750,15 +4696,15 @@ main() {
         check-self) check_self ;;
         security-check) shift; security_check "$@" ;;
         security-apply) security_apply ;;
-        fallback-limit) shift; fallback_command "$@" ;;
-        __fallback-apply) shift; fallback_apply "$@" ;;
         website) website_status ;;
         website-random) shift; website_random "$@" ;;
         cert) shift; cert_command "$@" ;;
         __self-domain) shift; self_domain_apply "$@" ;;
         __cert-renew) self_cert_renew ;;
         __cert-alert) self_cert_alert ;;
-        show) show_node ;;
+        show) show_command ;;
+        handoff) shift; handoff_node "$@" ;;
+        takeback) shift; takeback_node "$@" ;;
         addr) shift; address_node "$@" ;;
         status) status_node ;;
         transport) shift; transport_command "$@" ;;
@@ -4778,7 +4724,6 @@ main() {
         rotate-keys) rotate_keys_node ;;
         __keys-apply) rotate_keys ;;
         rename) shift; rename_node "$@" ;;
-        refresh-ip) refresh_ip ;;
         start) start_node ;;
         stop) stop_node ;;
         restart) restart_node ;;
@@ -4790,10 +4735,6 @@ main() {
         restore-config) shift; restore_config_node "$@" ;;
         __restore-config-apply) restore_config_apply ;;
         cleanup-packages) shift; cleanup_packages "$@" ;;
-        [1-9]|1[0-7]|19|2[0-7])
-            need_root
-            warn '数字命令参数沿用旧编号；交互菜单已重新编号，建议使用 install-self/show/uninstall 等命名命令。' >&2
-            legacy_numeric_action "$1" ;;
         *) print_help; exit 2 ;;
     esac
 }
