@@ -95,6 +95,8 @@ systemctl() {
 curl() {
     if [[ "$1" == --version ]]; then printf 'curl HTTP2\n';
     elif [[ "$*" == *'.well-known/acme-challenge/'* ]]; then cat "$SELF_WEB/.well-known/acme-challenge/${*: -1:1}" 2>/dev/null || printf '%s' "${*: -1}" | awk -F/ '{print $NF}';
+    # 按实际生成的站点决定首页状态码：minimal 模式的 location 直接返回 404。
+    elif [[ -f "$SELF_SITE" ]] && grep -qF 'try_files /.vless-reality-404 =404;' "$SELF_SITE"; then printf '2 404'
     else printf '2 200'; fi
 }
 mv() {
@@ -199,6 +201,39 @@ before_page_change="$(sha256sum "$CONFIG" "$MARKER" "$LINK_FILE" "$SELF_SITE" "$
 website_random >/dev/null
 [[ "$(sha256sum "$CONFIG" "$MARKER" "$LINK_FILE" "$SELF_SITE" "$SELF_DIR/state.json")" == "$before_page_change" ]]
 [[ "$(sha256sum "$SELF_WEB/index.html")" != "$old_page" ]]; self_file_owned "$SELF_WEB/index.html"
+# 网页模式与回落限流：只改站点和 state.json 并同步归属记录；检查失败回滚；卸载时一并删除。
+website_limit_valid 64k 32 10 && website_limit_valid 1m 4 1000 && website_limit_valid 8k 1024 1
+for bad in '4k 32 10' '2g 32 10' '64x 32 10' '64k 3 10' '64k 2000 10' '64k 32 0' '64k 32 1001' '0 32 10'; do
+    # shellcheck disable=SC2086
+    if website_limit_valid $bad; then echo "应拒绝限流参数：$bad"; exit 1; fi
+done
+if (website_command limit on 4k 32 10 >/dev/null 2>&1); then echo '无效参数不应修改'; exit 1; fi
+if (website_command mode hidden >/dev/null 2>&1); then exit 1; fi
+STAGE=security-rule
+site_before="$(sha256sum "$SELF_SITE" "$SELF_DIR/state.json" "$SELF_DIR/files.sha256")"
+if (website_command mode minimal >/dev/null 2>&1); then echo '检查失败时网页模式应回滚'; exit 1; fi
+[[ "$(sha256sum "$SELF_SITE" "$SELF_DIR/state.json" "$SELF_DIR/files.sha256")" == "$site_before" ]]
+STAGE=success
+website_command mode minimal > "$TEST_DIR/website.log" 2>&1 || { cat "$TEST_DIR/website.log"; exit 1; }
+website_command limit on > "$TEST_DIR/website.log" 2>&1 || { cat "$TEST_DIR/website.log"; exit 1; }
+# 不带参数时默认取最小值 8k 4 1（突发 2）。
+[[ "$(self_site_mode)" == minimal && "$(self_site_limit)" == '8k 4 1' && "$(self_expected_code)" == 404 ]]
+grep -qF 'try_files /.vless-reality-404 =404;' "$SELF_SITE" && ! grep -qF 'try_files $uri' "$SELF_SITE" || exit 1
+grep -qF 'limit_req_zone $server_name zone=vless_reality_self_req:1m rate=1r/s;' "$SELF_SITE"
+grep -qF 'limit_conn vless_reality_self_conn 4;' "$SELF_SITE" && grep -qF 'limit_rate 8k;' "$SELF_SITE"
+grep -qF 'burst=2 nodelay' "$SELF_SITE" && grep -qF 'limit_req_status 503;' "$SELF_SITE"
+self_file_owned "$SELF_SITE" && self_file_owned "$SELF_DIR/state.json"
+[[ "$(website_command mode minimal 2>&1)" == *'无需修改'* && "$(website_command limit on 8k 4 1 2>&1)" == *'无需修改'* ]]
+wr="$( (website_random) 2>&1)" || true
+[[ "$wr" == *'minimal 模式'* ]] || { printf '%s\n' "$wr"; exit 1; }
+ws="$(website_status 2>&1)" || true
+[[ "$ws" == *'网页模式：minimal'*'回落限流：已开启（每连接 8k/s，同时连接 4，每秒请求 1'*'首页 HTTP/2 404'* ]] || { printf '%s\n' "$ws"; exit 1; }
+# 换回 normal 与关闭限流；再开启后卸载，验证不留残留。
+website_command mode normal >/dev/null 2>&1 && website_command limit off >/dev/null 2>&1
+grep -qF 'try_files $uri $uri/ =404;' "$SELF_SITE" && ! grep -qE 'limit_(req|conn|rate)' "$SELF_SITE" && [[ "$(self_expected_code)" == 200 ]] || exit 1
+website_command mode minimal >/dev/null 2>&1 && website_command limit on 128k 64 20 >/dev/null 2>&1
+grep -qF 'limit_rate 128k;' "$SELF_SITE" && grep -qF 'burst=40 nodelay' "$SELF_SITE"
+[[ -z "$(find "$SELF_DIR/work" -name 'website-backup.*')" ]]
 mkdir "$SELF_DIR/work/site-backup.orphan"; cp "$SELF_WEB/index.html" "$SELF_DIR/work/site-backup.orphan/index.html"
 printf 'interrupted page\n' > "$SELF_WEB/.well-known/acme-challenge/.page.orphan"
 # 安全检查记录应随项目目录一起清理。

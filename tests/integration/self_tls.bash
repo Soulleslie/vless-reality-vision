@@ -238,6 +238,29 @@ for mode in off native xorpub random; do
         jq -e '.result=="pending" and .external=="unverified" and .public_probe=="unverified"' "$SELF_DIR/network-check.json" >/dev/null
         [[ "$(stat -c %a "$SELF_DIR/network-check.json")" == 600 ]]
     fi
+    if [[ "$mode" == off ]]; then
+        # 网页模式与回落限流：真实 Nginx 返回 404、超限返回 503；只重载 Nginx，Xray 进程不变。
+        website_pid="$server_pid"
+        website_command mode minimal > "$TEST_DIR/website.log" 2>&1 || { cat "$TEST_DIR/website.log"; exit 1; }
+        [[ "$(command curl --noproxy '*' --http2 -sS -o /dev/null -w '%{http_code}' --resolve "$SNI:443:$container_ip" "https://$SNI/")" == 404 ]]
+        self_http_check "$SNI" "$container_ip" 443
+        self_authority_check "$SNI" 443 "$container_ip"
+        website_command limit on > "$TEST_DIR/website.log" 2>&1 || { cat "$TEST_DIR/website.log"; exit 1; }
+        nginx -t >/dev/null 2>&1
+        sleep 3
+        codes="$(for attempt in {1..10}; do command curl --noproxy '*' --http1.1 -sS -o /dev/null -w '%{http_code}\n' \
+            --resolve "$SNI:8443:127.0.0.1" "https://$SNI:8443/"; done | sort | uniq -c | tr '\n' ' ')"
+        [[ "$codes" == *' 404 '* && "$codes" == *' 503 '* ]] || { echo "回落限流未按预期生效：$codes"; exit 1; }
+        sleep 3
+        website_command limit off > "$TEST_DIR/website.log" 2>&1 || { cat "$TEST_DIR/website.log"; exit 1; }
+        website_command mode normal > "$TEST_DIR/website.log" 2>&1 || { cat "$TEST_DIR/website.log"; exit 1; }
+        self_site_http_matches "$SNI" "$SELF_WEB/index.html"
+        self_http_check "$SNI" "$container_ip" 443
+        [[ "$server_pid" == "$website_pid" ]]; kill -0 "$server_pid"
+        [[ -z "$(find "$SELF_DIR/work" -name 'website-backup.*')" ]]
+        self_file_owned "$SELF_SITE"; self_file_owned "$SELF_DIR/state.json"
+        printf '真实 Nginx：网页 404 模式、回落限流 503、恢复与 Xray 不重启通过\n'
+    fi
     transport_invariants="$(sha256sum "$SELF_SITE" "$SELF_WEB/index.html" "$SELF_DIR/acme/live/$SNI/"*.pem)"
     original_marker="$(head -10 "$MARKER")"
     tcp_config="$(jq -S . "$CONFIG" | sha256sum)"; tcp_link="$(sha256sum "$LINK_FILE")"

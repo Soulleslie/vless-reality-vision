@@ -209,6 +209,27 @@ VLESS_CF_CREDENTIALS=/root/new-cloudflare.ini vless-reality cert token
 - 可与已运行且无端口冲突的标准 Debian/Ubuntu Nginx 共存，只添加专属 `conf.d/vless-reality-self.conf`。不改主配置或已有站点。已有 Nginx 若启用了其他站点但处于停止状态，会拒绝自动启动，避免意外开放那些入口。非标准主配置未 include `conf.d/*.conf` 时停止。
 - 本次全新安装 Nginx 时，暂时抑制包安装自动启动，并记录/暂存软件包默认站点入口；卸载时移除本次安装的 Nginx/Certbot 等软件包（见「软件包清理」）。安装前已有的 Nginx 不会被卸载。
 
+### 网页模式与回落限流
+
+未通过节点认证的 HTTPS 请求（浏览器访问、主动探测）会回落到本机 Nginx 网站。可按需调整它的表现，两项设置互相独立、默认都关闭：
+
+```bash
+vless-reality website mode minimal      # 访问域名返回 404，不显示网页
+vless-reality website mode normal       # 恢复显示随机网页（默认）
+vless-reality website limit on          # 开启回落限流，默认取最小值：每连接 8k/s、同时连接 4、每秒请求 1（突发 2）
+vless-reality website limit on 64k 32 10  # 自定义：每连接速率、同时连接数、每秒请求数
+vless-reality website limit off         # 关闭回落限流
+vless-reality website                   # 查看当前网页模式与限流状态
+```
+
+- 404 由真实 Nginx 正常返回，比握手后直接断开更像普通网站，不容易被识别为异常；
+- 回落源都是本机回环，Nginx 无法区分访问者，因此限流是全局总量：超出返回 503；被占满时只影响伪装网站，认证成功的代理连接不经过 Nginx，不受影响；
+- 参数范围：每连接速率 8k–1g，同时连接数 4–1024，每秒请求数 1–1000；
+- 只重写并重载本脚本的 Nginx 站点，不改动 Xray；节点交给面板托管后同样有效（前提是面板节点的 REALITY 目标仍为 `127.0.0.1:8443`）；
+- 切换前核对网站基线，切换后检查 TLS、首页状态码（normal 为 200、minimal 为 404）及 SNI/Host 拒绝，失败自动回滚；HTTP-01 续期入口不受影响；
+- minimal 模式下不能更换随机网页，先切回 normal；
+- 设置保存在 `/etc/vless-reality-self/state.json`，限流规则写在本脚本的站点文件内，卸载时一并删除，不留残留。
+
 ### 静态网页
 
 自有域名**新安装**时，从个人手记、技术笔记、工作室、视觉画廊、阅读记录和行走随笔六种布局中随机选择，再组合配色、系统字体、标题、段落顺序及 SVG 图形。无需额外输入，生成后固定保存，不随访问、重启、续期、切换连接地址、更换域名或升级而重新随机。页面不嵌入节点地址、UUID、密钥、Token 或域名配置。
@@ -249,7 +270,9 @@ systemctl list-timers vless-reality-cert.timer
 
 ```bash
 vless-reality show                 # 按当前 IP/域名选择生成受保护链接
-vless-reality website              # 本地网站状态
+vless-reality website              # 本地网站状态、网页模式与回落限流
+vless-reality website mode minimal # 访问域名返回 404（normal 恢复网页）
+vless-reality website limit on     # 回落限流（默认最小值；off 关闭）
 vless-reality website-random       # 更换随机网页，保留节点信息、链接和证书
 vless-reality check-self           # 完整检查
 vless-reality security-check       # 安全配置、认证拒绝、DNS/CAA、权限和带宽样本
