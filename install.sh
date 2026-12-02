@@ -6,7 +6,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION='2.8.2'
+SCRIPT_VERSION='2.9.0'
 SCRIPT_PATH="${BASH_SOURCE[0]}"
 XRAY_API='https://api.github.com/repos/XTLS/Xray-core/releases'
 XRAY_BIN='/usr/local/bin/xray'
@@ -1083,6 +1083,7 @@ handoff_status() {
     say "REALITY SNI：${SNI}:443"
     if [[ "$NODE_MODE" == self ]]; then
         if self_tls_check "$SNI" 127.0.0.1:8443; then ok '本地网站：TLS 1.3 / X25519 / H2 正常（面板节点的伪装目标）'; else warn '本地网站验证失败：面板节点的伪装可能受影响'; fi
+        website_settings_line
         cert_status
     fi
     say '客户端请使用面板的订阅；本脚本保存的链接已失效。'
@@ -1778,6 +1779,7 @@ status_node() {
     fi
     if [[ "$NODE_MODE" == self ]]; then
         if self_tls_check "$SNI" 127.0.0.1:8443; then ok '本地网站：TLS 1.3 / X25519 / H2 正常'; else warn '本地网站验证失败'; fi
+        website_settings_line
         self_network_status
         cert_status
     elif target_tls_ok "$SNI"; then ok '伪装站点：TLS 1.3 正常'; else warn '伪装站点：当前验证失败'; fi
@@ -3140,6 +3142,23 @@ self_nginx_write() {
     version="$(nginx -v 2>&1 | sed -n 's|.*nginx/\([0-9.]*\).*|\1|p')"
     dpkg --compare-versions "$version" ge 1.19.4 || return 1
     if dpkg --compare-versions "$version" ge 1.25.1; then h2listen=''; h2directive='http2 on;'; fi
+    local limit rate conn req limit_zones='' limit_server='' site_location
+    site_location='location / { limit_except GET HEAD { deny all; } try_files $uri $uri/ =404; }'
+    # minimal 用不存在的文件产生 404（而非 return），使请求同样经过限流阶段。
+    [[ "$(self_site_mode)" != minimal ]] || site_location='location / { limit_except GET HEAD { deny all; } try_files /.vless-reality-404 =404; }'
+    limit="$(self_site_limit)"
+    if [[ -n "$limit" ]]; then
+        read -r rate conn req <<< "$limit"
+        # 回落源都是本机回环，按来源限流无意义：以站点名为键做全局限流。
+        limit_zones="limit_conn_zone \$server_name zone=vless_reality_self_conn:1m;
+limit_req_zone \$server_name zone=vless_reality_self_req:1m rate=${req}r/s;"
+        limit_server="limit_conn vless_reality_self_conn $conn;
+    limit_conn_status 503;
+    limit_req zone=vless_reality_self_req burst=$((req * 2)) nodelay;
+    limit_req_status 503;
+    limit_rate_after 64k;
+    limit_rate $rate;"
+    fi
     tmp="$(mktemp "$SELF_DIR/work/nginx.XXXXXX")" || return 1
     {
         printf '# vless-reality-self managed site\n'
@@ -3163,6 +3182,7 @@ EOF
 # xver=0: all fallback peers are loopback. Never trust a client X-Forwarded-For.
 map \$ssl_server_name \$vless_self_sni_ok { default 0; ~*^${escaped}\$ 1; }
 map \$http_host \$vless_self_host_ok { default 0; ~*^${escaped}(:443|:8443)?\$ 1; }
+$limit_zones
 server {
     listen 127.0.0.1:8443 ssl $h2listen default_server;
     $h2directive
@@ -3189,6 +3209,7 @@ server {
     keepalive_timeout 15s;
     send_timeout 15s;
     keepalive_requests 1000;
+    $limit_server
     access_log off;
     add_header X-Content-Type-Options nosniff always;
     add_header Referrer-Policy no-referrer always;
@@ -3196,7 +3217,7 @@ server {
     if (\$vless_self_sni_ok = 0) { return 421; }
     if (\$vless_self_host_ok = 0) { return 421; }
     if (\$host != "$domain") { return 421; }
-    location / { limit_except GET HEAD { deny all; } try_files \$uri \$uri/ =404; }
+    $site_location
     location ~ /\. { deny all; }
 }
 EOF
@@ -3380,6 +3401,7 @@ website_random() (
     [[ $# == 0 ]] || fail '用法：website-random（仅更换自有域名网页）'
     self_operation_lock; load_metadata
     [[ "$NODE_MODE" == self ]] || fail '随机网页仅适用于自有域名模式。'
+    [[ "$(self_site_mode)" != minimal ]] || fail "当前为 minimal 模式（网页不对外显示）：先运行 $(cmd_name) website mode normal，再更换网页。"
     if ! self_managed_paths_ok || ! self_cleanup_preflight || ! self_config_check; then fail '资源归属或节点配置异常，未更换网页。'; fi
     [[ -f "$SELF_WEB/index.html" && ! -L "$SELF_WEB/index.html" ]] || fail '原网页缺失或路径异常，未修改。'
     systemctl is-active --quiet nginx || fail 'Nginx 当前未运行，请先恢复原网站。'
@@ -3488,11 +3510,46 @@ self_loaded_cert_matches() {
     disk="$(openssl x509 -in "$SELF_DIR/acme/live/$domain/cert.pem" -noout -fingerprint -sha256)" || return 1
     [[ "$loaded" == "$disk" ]]
 }
+# 网站设置保存在 state.json：site_mode（normal 随机网页 / minimal 返回 404）与 site_limit（回落限流参数，缺省为关闭）。
+self_site_mode() {
+    local mode=''
+    [[ -f "$SELF_DIR/state.json" ]] && mode="$(jq -r '.site_mode // "normal"' "$SELF_DIR/state.json" 2>/dev/null)"
+    if [[ "$mode" == minimal ]]; then printf minimal; else printf normal; fi
+}
+website_limit_valid() {
+    local rate="$1" conn="$2" req="$3" number unit bytes
+    [[ "$rate" =~ ^([1-9][0-9]{0,6})([kKmM]?)$ ]] || return 1
+    number="${BASH_REMATCH[1]}"; unit="${BASH_REMATCH[2],,}"
+    case "$unit" in k) bytes=$((number * 1024)) ;; m) bytes=$((number * 1048576)) ;; *) bytes="$number" ;; esac
+    (( bytes >= 8192 && bytes <= 1073741824 )) || return 1
+    [[ "$conn" =~ ^[1-9][0-9]{0,3}$ ]] && (( conn >= 4 && conn <= 1024 )) || return 1
+    [[ "$req" =~ ^[1-9][0-9]{0,3}$ ]] && (( req >= 1 && req <= 1000 ))
+}
+# 输出“速率 连接数 每秒请求数”；未开启或记录无效时为空。
+self_site_limit() {
+    local values
+    [[ -f "$SELF_DIR/state.json" ]] || return 0
+    values="$(jq -r 'if (.site_limit | type) == "object" then "\(.site_limit.rate) \(.site_limit.conn) \(.site_limit.req)" else empty end' "$SELF_DIR/state.json" 2>/dev/null)" || return 0
+    # shellcheck disable=SC2086 # 三个以空格分隔的字段。
+    if [[ -n "$values" ]] && website_limit_valid $values; then printf '%s' "$values"; fi
+}
+self_expected_code() { if [[ "$(self_site_mode)" == minimal ]]; then printf 404; else printf 200; fi; }
+website_settings_line() {
+    local limit
+    limit="$(self_site_limit)"
+    if [[ "$(self_site_mode)" == minimal ]]; then say '网页模式：minimal（访问域名返回 404，不显示网页）'; else say '网页模式：normal（显示随机网页）'; fi
+    if [[ -n "$limit" ]]; then
+        read -r rate conn req <<< "$limit"
+        say "回落限流：已开启（每连接 ${rate}/s，同时连接 ${conn}，每秒请求 ${req}，超出返回 503）"
+    else
+        say '回落限流：未开启'
+    fi
+}
 self_http_check() {
     local domain="$1" address="$2" port="$3" result
-    result="$(curl --noproxy '*' --http2 --tlsv1.3 --tls-max 1.3 -fsS --connect-timeout 5 --max-time 15 \
+    result="$(curl --noproxy '*' --http2 --tlsv1.3 --tls-max 1.3 -sS --connect-timeout 5 --max-time 15 \
         --resolve "$domain:$port:$address" -o /dev/null -w '%{http_version} %{http_code}' "https://$domain:$port/")" || return 1
-    [[ "$result" == '2 200' ]]
+    [[ "$result" == "2 $(self_expected_code)" ]]
 }
 self_wait_tls() {
     local attempt
@@ -3780,12 +3837,86 @@ website_status() {
     [[ "$NODE_MODE" == self ]] || fail '此命令仅用于自有域名模式。'
     local SELF_CHECK_FAILURES=0
     say "网站：https://$SNI（本机 127.0.0.1:8443）"
+    website_settings_line
     self_report 'Nginx 服务运行' systemctl is-active --quiet nginx
     self_report '8443 仅回环监听' self_listener_check
     self_report 'TLS 1.3 / X25519 / H2 与证书' self_tls_check "$SNI" 127.0.0.1:8443
-    self_report '首页 HTTP/2 200，无跳转' self_http_check "$SNI" 127.0.0.1 8443
+    self_report "首页 HTTP/2 $(self_expected_code)，无跳转" self_http_check "$SNI" 127.0.0.1 8443
     (( SELF_CHECK_FAILURES == 0 ))
 }
+website_usage() {
+    fail "用法：$(cmd_name) website [status] | website mode normal|minimal | website limit on [每连接速率 同时连接数 每秒请求数] | website limit off"
+}
+website_command() {
+    case "${1:-status}" in
+        status) [[ $# -le 1 ]] || website_usage; website_status ;;
+        mode)
+            [[ $# == 2 && "$2" =~ ^(normal|minimal)$ ]] || website_usage
+            website_setting mode "$2" ;;
+        limit)
+            case "${2:-}" in
+                on)
+                    [[ $# == 2 || $# == 5 ]] || website_usage
+                    website_setting limit on "${3:-8k}" "${4:-4}" "${5:-1}" ;;
+                off) [[ $# == 2 ]] || website_usage; website_setting limit off ;;
+                *) website_usage ;;
+            esac ;;
+        *) website_usage ;;
+    esac
+}
+# 修改网页模式或回落限流：只重写并重载本脚本的 Nginx 站点，不改动 Xray（节点交给面板托管时同样适用）。
+# 先核对当前基线，备份站点、state.json 与归属清单；新配置的 TLS、首页状态码、SNI/Host 检查未通过时回滚。
+# 设置与限流区域都在本脚本的 state.json 和站点文件内，卸载时随之删除。
+website_setting() (
+    need_root; self_operation_lock; load_metadata
+    [[ "$NODE_MODE" == self ]] || fail '网页模式和回落限流仅适用于自有域名模式。'
+    local kind="$1" action="$2" filter description backup committed=0 rc current tmp
+    case "$kind/$action" in
+        mode/*)
+            [[ "$(self_site_mode)" != "$action" ]] || { ok "网页模式已是 $action，无需修改。"; return 0; }
+            filter='.site_mode = $mode'
+            if [[ "$action" == minimal ]]; then description='网页模式已改为 minimal：访问域名返回 404，不再显示网页。'
+            else description='网页模式已改为 normal：恢复显示随机网页。'; fi ;;
+        limit/on)
+            website_limit_valid "$3" "$4" "$5" \
+                || fail '回落限流参数无效：每连接速率 8k–1g（如 64k、1m），同时连接数 4–1024，每秒请求数 1–1000。'
+            current="$(self_site_limit)"
+            [[ "$current" != "$3 $4 $5" ]] || { ok '回落限流已按相同参数开启，无需修改。'; return 0; }
+            filter='.site_limit = {rate: $rate, conn: ($conn | tonumber), req: ($req | tonumber)}'
+            description="回落限流已开启：每连接 $3/s，同时连接 $4，每秒请求 $5（超出返回 503）。" ;;
+        limit/off)
+            [[ -n "$(self_site_limit)" ]] || { ok '回落限流未开启，无需修改。'; return 0; }
+            filter='del(.site_limit)'
+            description='回落限流已关闭。' ;;
+        *) fail '未知的网站设置。' ;;
+    esac
+    self_cleanup_preflight || fail '自有域名资源已改变或被共享，未修改。'
+    systemctl is-active --quiet nginx || fail 'Nginx 当前未运行，请先恢复原网站。'
+    self_wait_tls "$SNI" || fail '当前网站 TLS/证书/首页基线未通过，未修改。'
+    backup="$(mktemp -d "$SELF_DIR/work/website-backup.XXXXXX")" || exit 1
+    if ! cp -a "$SELF_SITE" "$backup/site.conf" || ! cp -a "$SELF_DIR/state.json" "$SELF_DIR/files.sha256" "$backup/"; then
+        rm -rf -- "$backup"; fail '网站设置备份失败，未修改。'
+    fi
+    trap 'rc=$?; trap - EXIT
+        if (( ! committed )); then
+            if ! cp -a "$backup/site.conf" "$SELF_SITE" || ! cp -a "$backup/state.json" "$backup/files.sha256" "$SELF_DIR/" || ! self_nginx_apply; then
+                warn "网站设置回滚失败，保留备份：$backup" >&2; exit 1
+            fi
+        fi
+        rm -rf -- "$backup"; exit "$rc"' EXIT
+    tmp="$backup/state.next"
+    if ! jq --arg mode "$action" --arg rate "${3:-}" --arg conn "${4:-0}" --arg req "${5:-0}" "$filter" "$SELF_DIR/state.json" > "$tmp" \
+        || ! chmod 600 "$tmp" || ! mv -f -- "$tmp" "$SELF_DIR/state.json" || ! self_track "$SELF_DIR/state.json"; then
+        fail '无法保存网站设置，正在恢复。'
+    fi
+    SELF_METHOD="$(self_state method)"
+    if ! self_nginx_write "$SNI" || ! self_nginx_apply; then fail 'Nginx 站点配置应用失败，正在恢复。'; fi
+    self_wait_security "$SNI" || fail '新设置的 HTTPS、首页状态码或 SNI/Host 检查未通过，正在恢复。'
+    # shellcheck disable=SC2034 # EXIT trap 读取提交状态。
+    committed=1
+    ok "$description"
+    say '只重载了 Nginx；Xray、节点参数和证书均未改变。'
+)
 self_prepare() {
     local active=false enabled=false had_nginx=false token=''
     systemctl is-active --quiet nginx && active=true
@@ -4209,10 +4340,10 @@ check_self() {
     self_report 'REALITY 本机 target、域名和传输配置' self_config_check
     self_report 'Nginx TLS 1.3 / X25519 / ALPN h2 / 证书链与域名' self_tls_check "$SNI" 127.0.0.1:8443
     self_report 'Nginx 已加载磁盘上的当前证书' self_loaded_cert_matches "$SNI"
-    self_report '本机网站 HTTP/2 200，无跳转' self_http_check "$SNI" 127.0.0.1 8443
+    self_report "本机网站 HTTP/2 $(self_expected_code)，无跳转" self_http_check "$SNI" 127.0.0.1 8443
     self_report '拒绝未知 SNI 和无 SNI' self_reject_check "$SNI"
     self_report 'SNI 与 Host/:authority 一致性' self_authority_check "$SNI"
-    self_report 'Xray 本机 443 HTTPS 回落，HTTP/2 200' self_http_check "$SNI" 127.0.0.1 443
+    self_report "Xray 本机 443 HTTPS 回落，HTTP/2 $(self_expected_code)" self_http_check "$SNI" 127.0.0.1 443
     if self_public_probe "$SNI" "$ip"; then
         public_result=passed; ok '通过：公网地址 443 HTTPS 回落（检测源为本机）'
     else
@@ -4564,7 +4695,7 @@ security_check() {
     security_item 'CAA 证书颁发机构约束' security_caa_check "$SNI"
     self_report 'TLS 1.3 / X25519 / H2 和有效证书' self_tls_check "$SNI" 127.0.0.1:8443
     self_report 'Nginx 已加载当前证书' self_loaded_cert_matches "$SNI"
-    self_report '网站 HTTP/2 200，无跳转' self_http_check "$SNI" 127.0.0.1 443
+    self_report "网站 HTTP/2 $(self_expected_code)，无跳转" self_http_check "$SNI" 127.0.0.1 443
     self_report '未知和无 SNI 被拒绝' self_reject_check "$SNI"
     self_report 'SNI 与 Host/:authority 不匹配返回 421' self_authority_check "$SNI"
     self_report '证书续期 timer、dry-run 和 hook' self_renew_ready
@@ -4599,7 +4730,9 @@ VLESS + REALITY + Vision 节点管理脚本 v${SCRIPT_VERSION}
                                安装自有域名 REALITY（固定 443）
   check-self                   检查自有域名完整部署
   cert [status|renew-test|token] 证书状态、续期测试或安全更换 Cloudflare Token
-  website                      查看本地网站状态
+  website [status]             查看本地网站状态、网页模式与回落限流
+  website mode normal|minimal  网页模式：normal 显示随机网页；minimal 访问域名返回 404
+  website limit on [速率 连接 请求]|off  回落限流（默认关闭；开启时默认取最小值 8k 4 1，超出返回 503）
   website-random               更换自有域名随机网页，保留节点信息且不重启服务
   security-check               检查自有域名认证、权限、DNS、TLS 和回落安全
   security-apply               更新自有域名 Nginx 安全配置，不更换网页
@@ -4758,7 +4891,7 @@ main() {
         check-self) check_self ;;
         security-check) shift; security_check "$@" ;;
         security-apply) security_apply ;;
-        website) website_status ;;
+        website) shift; website_command "$@" ;;
         website-random) shift; website_random "$@" ;;
         cert) shift; cert_command "$@" ;;
         __self-domain) shift; self_domain_apply "$@" ;;
