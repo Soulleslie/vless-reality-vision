@@ -51,6 +51,24 @@ done
 DNS_CASE=wrong
 output="$(self_dns_check node.example.com 2>&1 || true)"
 [[ "$output" == *'203.0.113.2'*'203.0.113.1'* ]]
+# 诊断不得显示内部通过标记（一个解析器通过、另一个失败时也一样）。
+for DNS_CASE in wrong resolver-error; do
+    output="$(self_dns_check node.example.com 2>&1 || true)"; [[ -n "$output" && "$output" != *vless-dns-verified* ]]
+done
+(
+    self_dns_resolver_check() { printf '解析器 %s 附加输出\n' "$3" >&2; }
+    if output="$(self_dns_check node.example.com 2>&1)"; then exit 1; fi
+    [[ "$output" == *'附加输出'* && "$output" != *vless-dns-verified* ]]
+)
+# Bash 5.0 不能 wait 较早的进程替换（返回 127）：结论只看检查输出，不受 wait 退出码影响。
+(
+    wait() { return 127; }
+    DNS_CASE=valid; self_dns_check node.example.com
+    for DNS_CASE in wrong cname ipv6 resolver-error; do
+        if output="$(self_dns_check node.example.com 2>&1)"; then echo "Bash 5.0 下 DNS 应拒绝 $DNS_CASE"; exit 1; fi
+        [[ "$output" != *vless-dns-verified* ]]
+    done
+)
 DNS_CASE=valid
 PORT=443; SNI=node.example.com; SERVER_IP=203.0.113.1; NODE_NAME=Test; PUBLIC_KEY=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB; SHORT_ID=0123456789abcdef
 NODE_MODE=self; VLESS_DECRYPTION=none

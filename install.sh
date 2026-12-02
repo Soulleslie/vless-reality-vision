@@ -6,7 +6,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION='2.9.1'
+SCRIPT_VERSION='2.9.2'
 SCRIPT_PATH="${BASH_SOURCE[0]}"
 XRAY_API='https://api.github.com/repos/XTLS/Xray-core/releases'
 XRAY_BIN='/usr/local/bin/xray'
@@ -3032,12 +3032,16 @@ self_dns_check() (
     pids+=("$!"); fds+=("$first_fd")
     exec {second_fd}< <(exec 7>&- 8>&- 9>&-; if self_dns_resolver_check "$domain" "$ip" 8.8.8.8 2>&1; then printf 'vless-dns-verified\n'; else exit 1; fi) || return 1
     pids+=("$!"); fds+=("$second_fd")
+    # 以输出判定：只有检查全部通过才会在最后写出通过标记。Bash 5.0 不能 wait 较早的进程替换（返回 127），
+    # 因此不依赖 wait 的退出码；wait 只用于回收进程。诊断中不显示内部标记。
     for index in 0 1; do
         output=''
         IFS= read -r -d '' output <&"${fds[index]}" || true
-        if wait "${pids[index]}" && [[ "$output" == $'vless-dns-verified\n' ]]; then :;
+        wait "${pids[index]}" 2>/dev/null || true
+        if [[ "$output" == $'vless-dns-verified\n' ]]; then :;
         elif (( result == 0 )); then
             result=1
+            output="${output//vless-dns-verified$'\n'/}"
             if [[ -n "$output" ]]; then diagnostic="$output";
             else printf -v diagnostic '失败：%s 的 DNS 检查未完整执行，请重试。\n' "${resolvers[index]}"; fi
         fi
@@ -3049,6 +3053,28 @@ self_dns_precheck() {
     valid_host "$1" || { warn '失败：只填完整域名，不要带 https://、端口、路径或空格。' >&2; return 1; }
     ensure_dns_tool || return 1
     self_dns_check "$1"
+}
+# 自有域名模式需要 Nginx ≥ 1.19.4（ssl_reject_handshake 拒绝未知 SNI）。在询问域名前，按已安装版本或软件源候选版本提前拦截，
+# 避免旧系统（如 Ubuntu 20.04/22.04、Debian 11 的 1.18）走到申请证书后才失败。无法得知版本时交给部署阶段的原有检查。
+SELF_NGINX_MIN=1.19.4
+self_nginx_known_version() {
+    local version=''
+    if command -v nginx >/dev/null 2>&1; then
+        version="$(nginx -v 2>&1 | sed -n 's|.*nginx/\([0-9][0-9.]*\).*|\1|p')"
+    elif command -v apt-cache >/dev/null 2>&1; then
+        version="$(LC_ALL=C apt-cache policy nginx 2>/dev/null | sed -n 's/^[[:space:]]*Candidate:[[:space:]]*\([^[:space:]]*\).*/\1/p' | sed -n 1p)"
+        version="${version#*:}"
+        [[ "$version" =~ ^[0-9] ]] || version=''
+    fi
+    printf '%s' "$version"
+}
+self_nginx_version_gate() {
+    local version
+    version="$(self_nginx_known_version)"
+    [[ -n "$version" ]] || return 0
+    command -v dpkg >/dev/null 2>&1 || return 0
+    dpkg --compare-versions "$version" ge "$SELF_NGINX_MIN" && return 0
+    fail "自有域名模式需要 Nginx ≥ $SELF_NGINX_MIN，本系统可用的 Nginx 为 $version（Ubuntu 20.04/22.04、Debian 11 均为 1.18）；未做任何修改。请改用 Debian 12/13 或 Ubuntu 24.04 及以上，或选择菜单 1 安装普通 REALITY。"
 }
 # 仅交互安装/更换自有域名使用；CLI 显式参数保持无人值守语义，仍须通过部署前预检。
 self_prompt_domain() {
@@ -3140,7 +3166,7 @@ self_preflight() {
 self_nginx_write() {
     local domain="$1" tls="${2:-yes}" http_domain="${3:-$1}" escaped="${1//./\\.}" version h2listen='http2' h2directive='' tmp
     version="$(nginx -v 2>&1 | sed -n 's|.*nginx/\([0-9.]*\).*|\1|p')"
-    dpkg --compare-versions "$version" ge 1.19.4 || return 1
+    dpkg --compare-versions "$version" ge "$SELF_NGINX_MIN" || return 1
     if dpkg --compare-versions "$version" ge 1.25.1; then h2listen=''; h2directive='http2 on;'; fi
     local limit rate conn req limit_zones='' limit_server='' site_location
     site_location='location / { limit_except GET HEAD { deny all; } try_files $uri $uri/ =404; }'
@@ -4016,6 +4042,7 @@ install_self() (
     [[ $# -le 7 ]] || fail '用法：install-self [域名] [cloudflare|http] [邮箱] [名称] [TFO:on|off] [加密:on|off] [模式]'
     [[ $# -lt 7 || "${6:-off}" == on ]] || fail '指定加密模式时须同时开启 VLESS Encryption。'
     NODE_MODE=self
+    self_nginx_version_gate
     local domain="${1:-}" method="${2:-}" email="${3:-}" name="${4:-Reality-Self}" tfo="${5:-off}" enc="${6:-off}" mode="${7:-native}" answer args=()
     if [[ -z "$domain" ]]; then
         [[ -t 0 ]] || fail '请指定自有域名。'
