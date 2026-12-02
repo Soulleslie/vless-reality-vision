@@ -40,7 +40,25 @@ website_random() { say website-random; }
 cert_command() { say "cert-$1"; }
 transport_command() { say "transport-${1:-menu}"; }
 [[ "$(menu_action 2)" == install-self && "$(menu_action 26)" == uninstall ]]
-[[ "$(menu_action 18)" == website ]]
+website_menu() { say website-menu; }
+[[ "$(menu_action 18)" == website-menu && "$(main website)" == website ]]
+unset -f website_menu; source <(sed -n '/^website_menu() {/,/^}/p' "$ROOT/install.sh")
+# 菜单 18 子菜单：每一项分派到对应的 website 命令（修改仍经过 website_setting 的检查与回滚）。
+load_metadata() { NODE_MODE="${TEST_NODE_MODE:-self}"; }
+website_settings_line() { say settings-line; }
+website_setting() { say "setting $*"; }
+menu18() { printf '%b' "$1" | website_menu 2>&1; }
+[[ "$(menu18 '1\n')" == *website ]]
+[[ "$(menu18 '2\n')" == *'setting mode normal' ]]
+[[ "$(menu18 '3\n')" == *'setting mode minimal' ]]
+[[ "$(menu18 '4\n')" == *'setting limit on 8k 4 1' ]]
+[[ "$(menu18 '5\n\n\n\n')" == *'setting limit on 8k 4 1' ]]
+[[ "$(menu18 '5\n 64k \n16\n\n')" == *'setting limit on 64k 16 1' ]]
+[[ "$(menu18 '6\n')" == *'setting limit off' ]]
+for answer in '' '00\n' '7\n'; do output="$(menu18 "$answer")"; [[ "$output" != *'setting '* && "$output" != *website ]]; done
+[[ "$(menu18 '3\n')" == settings-line*'1. 查看网站状态'*'6. 关闭回落限流'* ]]
+rc=0; output="$(TEST_NODE_MODE=reality menu18 '3\n')" || rc=$?
+[[ "$rc" != 0 && "$output" == *'仅适用于自有域名模式'* && "$output" != *'setting '* ]]
 [[ "$(menu_action 12)" == addr && "$(main addr ip)" == addr ]]
 # 旧数字参数与 refresh-ip 别名已删除：一律显示帮助并返回 2，不能执行任何操作。
 for legacy in 2 12 20 27 refresh-ip fallback-limit; do

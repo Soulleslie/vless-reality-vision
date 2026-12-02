@@ -6,7 +6,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION='2.9.0'
+SCRIPT_VERSION='2.9.1'
 SCRIPT_PATH="${BASH_SOURCE[0]}"
 XRAY_API='https://api.github.com/repos/XTLS/Xray-core/releases'
 XRAY_BIN='/usr/local/bin/xray'
@@ -3535,7 +3535,7 @@ self_site_limit() {
 }
 self_expected_code() { if [[ "$(self_site_mode)" == minimal ]]; then printf 404; else printf 200; fi; }
 website_settings_line() {
-    local limit
+    local limit rate conn req
     limit="$(self_site_limit)"
     if [[ "$(self_site_mode)" == minimal ]]; then say '网页模式：minimal（访问域名返回 404，不显示网页）'; else say '网页模式：normal（显示随机网页）'; fi
     if [[ -n "$limit" ]]; then
@@ -3847,6 +3847,37 @@ website_status() {
 website_usage() {
     fail "用法：$(cmd_name) website [status] | website mode normal|minimal | website limit on [每连接速率 同时连接数 每秒请求数] | website limit off"
 }
+# 回落限流开启时不填参数的默认值（允许的最小值）。
+WEBSITE_LIMIT_RATE=8k WEBSITE_LIMIT_CONN=4 WEBSITE_LIMIT_REQ=1
+# 菜单 18：查看网站状态，切换网页模式与回落限流；修改都经过 website_setting 的检查与失败回滚。
+website_menu() {
+    need_root
+    load_metadata
+    [[ "$NODE_MODE" == self ]] || fail '网站管理仅适用于自有域名模式。'
+    local answer rate conn req
+    website_settings_line
+    say '  1. 查看网站状态（TLS / 证书 / 首页检查）'
+    say '  2. 网页模式改为 normal（显示随机网页）'
+    say '  3. 网页模式改为 minimal（访问域名返回 404，不显示网页）'
+    say "  4. 开启回落限流（最小默认值：每连接 ${WEBSITE_LIMIT_RATE}/s，同时 ${WEBSITE_LIMIT_CONN} 个连接，每秒 ${WEBSITE_LIMIT_REQ} 个请求）"
+    say '  5. 开启回落限流（自定义数值）'
+    say '  6. 关闭回落限流'
+    say ' 00. 返回'
+    read -r -p '请选择 [1-6，回车返回]：' answer || return 0
+    case "$answer" in
+        1) website_command status ;;
+        2) website_command mode normal ;;
+        3) website_command mode minimal ;;
+        4) website_command limit on ;;
+        5)
+            read -r -p "每连接速率（8k–1g，如 64k、1m；回车 $WEBSITE_LIMIT_RATE）：" rate || return 0
+            read -r -p "同时连接数（4–1024；回车 $WEBSITE_LIMIT_CONN）：" conn || return 0
+            read -r -p "每秒请求数（1–1000；回车 $WEBSITE_LIMIT_REQ）：" req || return 0
+            website_command limit on "${rate:-$WEBSITE_LIMIT_RATE}" "${conn:-$WEBSITE_LIMIT_CONN}" "${req:-$WEBSITE_LIMIT_REQ}" ;;
+        6) website_command limit off ;;
+        *) return 0 ;;
+    esac
+}
 website_command() {
     case "${1:-status}" in
         status) [[ $# -le 1 ]] || website_usage; website_status ;;
@@ -3857,7 +3888,7 @@ website_command() {
             case "${2:-}" in
                 on)
                     [[ $# == 2 || $# == 5 ]] || website_usage
-                    website_setting limit on "${3:-8k}" "${4:-4}" "${5:-1}" ;;
+                    website_setting limit on "${3:-$WEBSITE_LIMIT_RATE}" "${4:-$WEBSITE_LIMIT_CONN}" "${5:-$WEBSITE_LIMIT_REQ}" ;;
                 off) [[ $# == 2 ]] || website_usage; website_setting limit off ;;
                 *) website_usage ;;
             esac ;;
@@ -4817,7 +4848,7 @@ show_menu() {
     say ' 17. 开关 VLESS Encryption / 修改模式'
     say '----------------------------------'
     say '【自有域名管理（仅自有域名模式）】'
-    say ' 18. 查看自有域名网站状态'
+    say ' 18. 网站管理（状态 / 网页模式 / 回落限流）'
     say ' 19. 查看 SSL 证书'
     say ' 20. 测试证书自动续期'
     say ' 21. 一键检查自有域名配置'
@@ -4846,7 +4877,7 @@ menu_action() {
         9) warn '操作后旧链接立即失效。'; rotate_keys_node ;;
         10) port_node ;; 11) rename_node ;; 12) address_node ;; 13) update_menu ;;
         14) sni_node ;; 15) show_fastest_sni ;; 16) tfo_node ;; 17) vlessenc_node ;;
-        18) website_status ;; 19) cert_command status ;; 20) cert_command renew-test ;;
+        18) website_menu ;; 19) cert_command status ;; 20) cert_command renew-test ;;
         21) check_self ;; 22) security_check ;; 23) panel_menu ;; 24) security_apply ;;
         25) log_node ;; 26) uninstall_node ;; 27) website_random ;; 28) cert_command token ;;
         29) transport_command ;; 30) manager_update ;; *) return 2 ;;
