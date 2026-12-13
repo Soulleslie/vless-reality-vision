@@ -44,39 +44,6 @@ if declare -F self_dns_resolver_check >/dev/null; then
     )
 fi
 
-# 48 个候选，各批的首项较慢；所有有效候选仍须复测，失败候选不复测。
-SNI_CANDIDATES=()
-for ((index=0; index<48; index++)); do printf -v host 's%02d.example.test' "$index"; SNI_CANDIDATES+=("$host"); done
-probe_target_latency() {
-    counter sni 1
-    case "$1" in s00.*|s16.*|s32.*) sleep 0.4 ;; *) sleep 0.01 ;; esac
-    printf '%s\n' "$1" >> "$TEST_DIR/sni.calls"
-    counter sni -1
-    case "$1" in s47.*) return 1 ;; s01.*) printf 1 ;; s00.*|s16.*|s32.*) printf 400 ;; *) printf 10 ;; esac
-}
-start="$(date +%s%3N)"; select_fastest_sni > "$TEST_DIR/sni.log"; end="$(date +%s%3N)"
-sni_ms=$((end-start))
-read -r active peak calls < "$TEST_DIR/sni.stats"
-[[ "$active" == 0 && "$peak" -le 16 && "$calls" == 95 && "$SNI" == s01.example.test ]]
-[[ "$(sort "$TEST_DIR/sni.calls" | uniq -c | awk '$2=="s47.example.test" {print $1}')" == 1 ]]
-[[ "$(sort "$TEST_DIR/sni.calls" | uniq -c | awk '$2!="s47.example.test" && $1!=2 {print}')" == '' ]]
-printf 'v%s SNI: %s ms，48 项初筛 + 47 项复测，峰值并行 %s\n' "$SCRIPT_VERSION" "$sni_ms" "$peak"
-if declare -F sni_wait_any_supported >/dev/null; then
-    (
-        # 模拟旧 Bash：未满 16 个时继续补任务，达到上限才沿用原批次等待。
-        sni_wait_any_supported() { return 1; }
-        legacy_pids=()
-        for index in 1 2; do sleep 0.05 & legacy_pids+=("$!"); done
-        sni_wait_slot legacy_pids
-        [[ "${#legacy_pids[@]}" == 2 ]]
-        for pid in "${legacy_pids[@]}"; do wait "$pid"; done
-        legacy_pids=()
-        for index in {1..16}; do sleep 0.05 & legacy_pids+=("$!"); done
-        sni_wait_slot legacy_pids
-        [[ "${#legacy_pids[@]}" == 0 ]]
-    )
-fi
-
 # 新版只在当前执行链复用成功刷新的 apt 索引，失败不缓存，下一次运行须重新刷新。
 if declare -F apt_update_once >/dev/null; then
     apt_fail=0

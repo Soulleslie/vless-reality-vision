@@ -20,9 +20,6 @@ printf '0' > "$KERNEL_STATE"
 need_root() { :; }
 need_command() { :; }
 load_metadata() { :; }
-show_node() { :; }
-# shellcheck disable=SC2329 # 由 tfo_node 间接调用。
-config_ok() { return 0; }
 systemctl() { return 1; }
 chown() { :; }
 chmod() { :; }
@@ -36,46 +33,37 @@ sysctl() {
     fi
 }
 
-tfo_apply on >/dev/null
-config_tfo_enabled
-kernel_tfo_server
-tfo_sysctl_is_ours
-[[ "$(kernel_tfo_value)" == 2 ]]
-[[ "$(tfo_sysctl_field original)" == 0 ]]
-tfo_apply off >/dev/null
-if config_tfo_enabled; then exit 1; fi
+# TFO 开关已移除：旧版本开启过的节点，卸载时仍须恢复内核原值并删除本脚本的持久化文件。
+legacy_tfo() {
+    printf '%s\n# original=%s\n# applied=%s\nnet.ipv4.tcp_fastopen = %s\n' "$TFO_TAG" "$1" "$2" "$2" > "$TFO_SYSCTL"
+    printf '%s' "$2" > "$KERNEL_STATE"
+}
+legacy_tfo 0 2
+tfo_sysctl_is_ours && kernel_tfo_server
+[[ "$(tfo_sysctl_field original)" == 0 && "$(tfo_sysctl_field applied)" == 2 ]]
+disable_kernel_tfo
 [[ "$(kernel_tfo_value)" == 0 && ! -e "$TFO_SYSCTL" ]]
-
-# shellcheck disable=SC2329 # 由 tfo_node 间接调用。
-config_ok() { return 1; }
-if (tfo_apply on >/dev/null 2>&1); then
-    printf '配置验证失败时应回滚 TFO\n' >&2
-    exit 1
-fi
-if config_tfo_enabled; then exit 1; fi
-[[ "$(kernel_tfo_value)" == 0 && ! -e "$TFO_SYSCTL" ]]
-config_ok() { return 0; }
-
-printf '由其他程序创建\n' > "$TFO_SYSCTL"
-if (tfo_apply on >/dev/null 2>&1); then
-    printf '内核 TFO 未开启时不得覆盖其他程序的设置文件\n' >&2
-    exit 1
-fi
-[[ "$(< "$TFO_SYSCTL")" == '由其他程序创建' ]]
-if config_tfo_enabled; then exit 1; fi
-printf '2' > "$KERNEL_STATE"
-tfo_apply on >/dev/null 2>&1
-config_tfo_enabled
-tfo_apply off >/dev/null
+# 内核值已被其他程序改动：保留当前值，只删除本脚本的文件。
+legacy_tfo 1 3
+printf '7' > "$KERNEL_STATE"
+disable_kernel_tfo 2>/dev/null
+[[ "$(kernel_tfo_value)" == 7 && ! -e "$TFO_SYSCTL" ]]
+# 不属于本脚本的设置文件：不改动。
+printf '由其他程序创建\n' > "$TFO_SYSCTL"; printf '2' > "$KERNEL_STATE"
+disable_kernel_tfo
 [[ "$(< "$TFO_SYSCTL")" == '由其他程序创建' && "$(kernel_tfo_value)" == 2 ]]
 rm -f -- "$TFO_SYSCTL"
+# 不再提供开关命令。
+# 状态：未开启时不显示；旧版本开启且生效时显示已开启；只剩一半设置时提示不一致。
+[[ -z "$(tfo_status_report 2>&1)" ]]
+printf '%s\n' '{"inbounds":[{"protocol":"vless","streamSettings":{"sockopt":{"tcpFastOpen":true}}}]}' > "$CONFIG"
+legacy_tfo 0 3
+[[ "$(tfo_status_report 2>&1)" == *'已开启（旧版本设置'* ]]
 printf '0' > "$KERNEL_STATE"
-
-tfo_apply on >/dev/null
-sysctl -q -w net.ipv4.tcp_fastopen=3
-tfo_apply off >/dev/null
-[[ "$(kernel_tfo_value)" == 3 && ! -e "$TFO_SYSCTL" ]]
-if config_tfo_enabled; then exit 1; fi
+[[ "$(tfo_status_report 2>&1)" == *'设置不一致'* ]]
+rm -f -- "$TFO_SYSCTL"
+printf '%s\n' '{"inbounds":[{"protocol":"vless","streamSettings":{"sockopt":{"tcpFastOpen":false}}}]}' > "$CONFIG"
+for removed in tfo_node tfo_apply enable_kernel_tfo; do if declare -F "$removed" >/dev/null; then exit 1; fi; done
 SNI=www.amazon.com
 PORT=443
 SHORT_ID=0123456789abcdef
@@ -85,4 +73,16 @@ if config_tfo_enabled; then exit 1; fi
 TFO_ENABLED=1
 write_config 00000000-0000-0000-0000-000000000000 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 config_tfo_enabled
-printf 'TFO 开关与回滚验证通过\n'
+# status 显示旧版本留下的 TFO 状态（网络相关检查用替身）。
+NODE_MODE=external; ADDR_MODE=auto; ADDR_DOMAIN=''; SERVER_IP=203.0.113.1; NODE_NAME=TFO-Test; XHTTP_PATH=''
+PUBLIC_KEY=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB; CLIENT_ENCRYPTION=none
+public_ipv4() { printf '203.0.113.1'; }; target_tls_ok() { return 0; }; installed_version() { printf '26.0.0'; }
+config_ok() { return 0; }; other_xray_managers() { :; }; ss() { :; }; LINK_FILE="$TEST_DIR/link.txt"
+legacy_tfo 0 2
+output="$(status_node 2>&1)" || true
+[[ "$output" == *'TCP Fast Open：已开启（旧版本设置'* ]] || { printf '%s\n' "$output"; exit 1; }
+rm -f -- "$TFO_SYSCTL"; printf '0' > "$KERNEL_STATE"; TFO_ENABLED=0
+write_config 00000000-0000-0000-0000-000000000000 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+output="$(status_node 2>&1)" || true
+[[ "$output" == *'REALITY SNI'* && "$output" != *'TCP Fast Open'* ]] || { printf '%s\n' "$output"; exit 1; }
+printf '旧版本 TFO 设置的读取与卸载清理验证通过\n'

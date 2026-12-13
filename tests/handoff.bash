@@ -90,8 +90,8 @@ rm -f "$STATE/xray-enabled"
 
 # 4. 托管中：启动、重启、修改节点、链接与恢复配置一律拒绝，配置与链接不变；show 不输出旧链接。
 before="$(sha256sum "$CONFIG" "$MARKER" "$LINK_FILE")"
-for command in start_node restart_node 'port_node 8443' uuid_node rotate_keys_node 'tfo_node on' 'rename_node 新名称' \
-    'address_node ip' 'address_node domain' 'restore_config_node --yes' check_self 'update_node' 'transport_command xhttp' 'sni_node www.example.org'; do
+for command in start_node restart_node 'port_node 8443' uuid_node rotate_keys_node \
+    'restore_config_node --yes' check_self 'update_node' 'sni_node www.example.org'; do
     # shellcheck disable=SC2086
     output="$( (${command}) 2>&1)" && { echo "托管中应拒绝：$command"; exit 1; }
     [[ "$output" == *'节点已交给面板托管'* ]] || { echo "$command：$output"; exit 1; }
@@ -225,15 +225,16 @@ output="$(takeback_node --yes 2>&1)"
 flag stopped-xray && ! handoff_active && flag xray-active && flag xray-enabled && ! config_has_foreign "$CONFIG" || exit 1
 [[ -z "$(find "$CONFIG_DIR" -name '.change-backup.*')" ]]
 
-# 10. 托管中 VPS 换 IP：addr refresh 只更新安装记录中的公网 IPv4，不改配置、不生成链接；其他地址修改仍拒绝。
+# 10. 托管中 VPS 换 IP：addr refresh 只更新安装记录中的公网 IPv4，不改配置、不生成链接；地址切换命令已移除。
 fixture; touch "$STATE/agent"; handoff_node --yes >/dev/null 2>&1; touch "$STATE/agent-port"
 # 面板保留 Vision flow 的用户：此时若误生成链接会改写链接文件，测试可据此发现。
 jq '.inbounds[0].settings.clients = [{id: "33333333-3333-4333-8333-333333333333", email: "panel", flow: "xtls-rprx-vision"}]' \
     "$CONFIG" > "$CONFIG.new" && mv "$CONFIG.new" "$CONFIG"
 before="$(sha256sum "$CONFIG" "$LINK_FILE")"
 [[ "$(address_node refresh 2>&1)" == *'公网 IPv4 未变化：203.0.113.1'* ]]
-output="$( (address_node) 2>&1)" && exit 1
-[[ "$output" == *'只允许 '*' addr refresh 更新记录的公网 IPv4'* ]] || { printf '%s\n' "$output"; exit 1; }
+[[ "$(address_node 2>&1)" == *'客户端连接地址'* ]]
+output="$( (address_node ip) 2>&1)" && exit 1
+[[ "$output" == *'不再支持切换'* ]] || { printf '%s\n' "$output"; exit 1; }
 export TEST_PUBLIC_IP=198.51.100.7
 output="$(status_node 2>&1)"
 [[ "$output" == *'公网 IPv4 已变化：当前 198.51.100.7，记录为 203.0.113.1'*'addr refresh'* ]] || { printf '%s\n' "$output"; exit 1; }
@@ -248,16 +249,16 @@ unset TEST_PUBLIC_IP
 # 11. 未托管但面板程序在运行：修改节点的命令一律拒绝（不启动后台任务、不改配置）；面板程序停止后照常执行。
 fixture; touch "$STATE/agent"
 before="$(sha256sum "$CONFIG" "$MARKER" "$LINK_FILE")"
-for command in 'port_node 8443' uuid_node rotate_keys_node 'tfo_node on' 'vlessenc_node on' 'sni_node www.example.org' \
-    'transport_command xhttp' 'restore_config_node --yes' 'update_node' 'update_menu'; do
+for command in 'port_node 8443' uuid_node rotate_keys_node 'sni_node www.example.org' \
+    'restore_config_node --yes' 'update_node' 'update_menu'; do
     # shellcheck disable=SC2086
     output="$( (${command}) 2>&1 </dev/null)" && { echo "面板运行时应拒绝：$command"; exit 1; }
     [[ "$output" == *'面板等 Xray 管理程序正在运行：mmw-agent'*'handoff'*'systemctl stop mmw-agent'* ]] || { echo "$command：$output"; exit 1; }
 done
 [[ "$(sha256sum "$CONFIG" "$MARKER" "$LINK_FILE")" == "$before" && ! -s "$JOB_LOG" ]]
-# 只读查看与只改链接/名称的操作不受影响。
+# 只读查看不受影响。
 [[ "$(transport_command status 2>&1)" == *'当前传输'* ]]
-rename_node 新名称 >/dev/null 2>&1
+[[ "$(address_node 2>&1)" == *'客户端连接地址'* ]]
 rm -f "$STATE/agent"
 ( uuid_node ) >/dev/null 2>&1 || true
 grep -q '__uuid-apply' "$JOB_LOG"

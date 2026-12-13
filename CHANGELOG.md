@@ -2,6 +2,19 @@
 
 按版本从新到旧排列。已有节点的更新方法见 [README](README.md#已有节点如何更新)。
 
+## v3.0.0
+
+**移除与面板重复的节点参数功能**（节点多由面板管理）。菜单由 1–30 改为 1–24 并重新编号，命令行同步精简：
+
+- 伪装域名测速优选：移除 `sni auto`、`sni-best`、安装时回车自动优选和候选域名列表；安装与 `sni` 须手动填写伪装域名，仍检查 TLS 1.3 与证书。
+- 传输切换：移除 `transport tcp|xhttp` 和原菜单 29；`transport` 只保留 `status` 与恢复旧版本中断切换的 `recover`。
+- VLESS Encryption 开关：移除 `vlessenc`、安装参数与原菜单 17。
+- TCP Fast Open 开关：移除 `tfo`、安装参数与原菜单 16。
+- 修改节点名称：移除 `rename` 与原菜单 11。
+- 连接地址切换：移除 `addr ip|domain` 与原菜单 12；保留 `addr refresh`（VPS 公网 IP 变化后更新记录与链接）。
+- 安装参数改为 `install [端口] [伪装域名] [名称]`、`install-self [域名] [cloudflare|http] [邮箱] [名称]`，旧的多余参数会被拒绝。
+- 已有节点兼容：旧版本设置的 XHTTP、VLESS Encryption、TFO 与连接地址方式照常运行，链接、状态、UUID/密钥轮换、托管/收回不受影响；TFO 持久化设置在卸载时照常清理。
+
 ## v2.10.0
 
 - 未交给面板、但面板等 Xray 管理程序正在运行时，修改节点的操作（换域名/伪装域名、端口、UUID、密钥、TFO、VLESS Encryption、传输、升级 Xray、`restore-config`）在输入和预检之前直接拒绝，提示先 `handoff` 或停止面板程序；避免两边同时改写配置导致修改失败。托管中更换网站域名、恢复中断的传输切换不受影响。

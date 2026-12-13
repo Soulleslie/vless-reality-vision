@@ -136,7 +136,7 @@ self_nginx_shared() { return 1; }
 # 目标配置错误必须让安装最终检查失败。
 if [[ "$STAGE" == target ]]; then self_config_check() { return 1; }; fi
 set +e
-( set -e; install_self node.example.com "$METHOD" admin@example.com Test off off > "$TEST_DIR/install.log" 2>&1 )
+( set -e; install_self node.example.com "$METHOD" admin@example.com Test > "$TEST_DIR/install.log" 2>&1 )
 result=$?
 set -e
 if (( result == 0 )) || [[ "$STAGE" == nat-pending && "$result" == 3 ]]; then
@@ -166,7 +166,8 @@ rm "$SELF_DIR/work"; mv "$TEST_DIR/work-kept" "$SELF_DIR/work"
 # 重复安装受保护。
 if (install_self node.example.com "$METHOD" admin@example.com Test >/dev/null 2>&1); then exit 1; fi
 [[ "$NODE_MODE" == self && "$(< "$LINK_FILE")" == *'@node.example.com:443?'* ]]
-address_node ip >/dev/null; load_metadata
+# 旧版本把连接地址改成了 IP（地址切换已移除，记录照常沿用）。
+ADDR_MODE=ip; write_marker; show_node >/dev/null; load_metadata
 [[ "$ADDR_MODE" == ip && "$(< "$LINK_FILE")" == *'@203.0.113.1:443?'* ]]
 old_config="$(sha256sum "$CONFIG")"; old_site="$(sha256sum "$SELF_SITE")"
 old_page="$(sha256sum "$SELF_WEB/index.html")"
@@ -191,7 +192,7 @@ self_domain_apply other.example.com > "$TEST_DIR/domain.log" 2>&1 || { cat "$TES
 load_metadata
 [[ "$SNI" == other.example.com && "$ADDR_MODE" == ip && "$(< "$LINK_FILE")" == *'@203.0.113.1:443?'* && "$(< "$LINK_FILE")" == *'&sni=other.example.com&'* ]]
 [[ "$(sha256sum "$SELF_WEB/index.html")" == "$old_page" ]]
-address_node domain >/dev/null; load_metadata
+ADDR_MODE=auto; write_marker; show_node >/dev/null; load_metadata
 [[ "$(< "$LINK_FILE")" == *'@other.example.com:443?'* ]]
 # 未托管但面板程序在运行：换域名在输入与预检之前就被拒绝。
 (
