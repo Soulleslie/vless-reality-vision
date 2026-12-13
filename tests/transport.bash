@@ -51,7 +51,10 @@ make_pending() {
     rm -rf -- "$dir"; mkdir -m 700 "$dir"
     cp -a "$CONFIG" "$dir/config.json"; cp -a "$MARKER" "$dir/.vless-reality-owned"; cp -a "$LINK_FILE" "$dir/link.txt"
     to_xhttp /0123456789abcdef01234567 "$dir/transport.json"
-    XHTTP_PATH=/0123456789abcdef01234567; marker_next="$dir/marker.next"; write_marker "$marker_next"; XHTTP_PATH=''
+    # 旧版本把下一份安装记录写到暂存位置：先写入后移走，再放回原记录。
+    marker_next="$dir/marker.next"; cp -a "$MARKER" "$dir/marker.keep"
+    XHTTP_PATH=/0123456789abcdef01234567; write_marker; XHTTP_PATH=''
+    command mv -f "$MARKER" "$marker_next"; command mv -f "$dir/marker.keep" "$MARKER"
     transport_record "$dir" "$ACTIVE" "$marker_next"
     cp -a "$dir/transport.json" "$CONFIG"
     # 第二种中断点：新的安装记录与链接也已写入。

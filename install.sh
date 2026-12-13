@@ -605,13 +605,13 @@ vlessenc_pair_mode() {
 }
 
 write_marker() {
-    local tmp destination="${1:-$MARKER}" fields
+    local tmp fields
     fields=("$PORT" "$SNI" "$NODE_NAME" "$SERVER_IP" "$PUBLIC_KEY" "$SHORT_ID" "$CLIENT_ENCRYPTION" "$NODE_MODE" "$ADDR_MODE" "$ADDR_DOMAIN")
     # 第 11 行保存 XHTTP Path，旧节点没有该行仍可管理。
     if [[ -n "$XHTTP_PATH" ]]; then fields+=("$XHTTP_PATH"); fi
     tmp="$(mktemp "$CONFIG_DIR/.marker.XXXXXX")" || return 1
     if printf '%s\n' "${fields[@]}" > "$tmp" \
-        && chown root:xray "$tmp" && chmod 640 "$tmp" && mv -fT -- "$tmp" "$destination"; then
+        && chown root:xray "$tmp" && chmod 640 "$tmp" && mv -fT -- "$tmp" "$MARKER"; then
         return 0
     fi
     rm -f -- "$tmp"
