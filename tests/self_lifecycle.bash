@@ -193,6 +193,45 @@ load_metadata
 [[ "$(sha256sum "$SELF_WEB/index.html")" == "$old_page" ]]
 address_node domain >/dev/null; load_metadata
 [[ "$(< "$LINK_FILE")" == *'@other.example.com:443?'* ]]
+# 托管中更换自有域名：只换证书、站点、安装记录与已保存的可用配置；面板的 Xray 配置与服务不变；失败回滚。
+show_node >/dev/null
+script_config="$TEST_DIR/script-config.json"; cp -a "$CONFIG" "$script_config"
+printf 'vless-reality-handoff-v1\nmanager=mmw-agent\n' > "$(handoff_file)"
+jq '.inbounds[0].settings.clients = [{id: "33333333-3333-4333-8333-333333333333", email: "panel"}] | .stats = {}' "$CONFIG" > "$CONFIG.new" && mv "$CONFIG.new" "$CONFIG"
+rm -f "$TEST_DIR/units/active-xray"
+panel_config="$(sha256sum "$CONFIG")"; good_before="$(sha256sum "$(good_config_file)")"
+handoff_before="$(sha256sum "$MARKER" "$SELF_SITE" "$SELF_DIR/state.json" "$SELF_DIR/files.sha256" "$LINK_FILE")"
+STAGE=domain-renewal
+if (self_domain_handoff_apply third.example.com > "$TEST_DIR/handoff-fail.log" 2>&1); then echo '托管中域名续期失败应回滚'; exit 1; fi
+[[ "$(< "$TEST_DIR/handoff-fail.log")" == *'新域名证书续期验证失败'* ]] || { cat "$TEST_DIR/handoff-fail.log"; exit 1; }
+[[ "$(sha256sum "$MARKER" "$SELF_SITE" "$SELF_DIR/state.json" "$SELF_DIR/files.sha256" "$LINK_FILE")" == "$handoff_before" ]]
+[[ "$(sha256sum "$CONFIG")" == "$panel_config" && "$(sha256sum "$(good_config_file)")" == "$good_before" ]]
+[[ -z "$(find "$SELF_DIR/work" -name 'domain-backup.*')" && ! -f "$TEST_DIR/units/active-xray" ]]
+STAGE=success
+# 前台入口（菜单 14 / sni）：托管中不被拒绝，后台任务完成后提示在面板修改 SNI，不输出旧链接。
+SCRIPT_PATH="$ROOT/install.sh"
+systemd-run() { [[ "$*" == *' __self-domain-handoff third.example.com' ]] && self_domain_handoff_apply "${@: -1}"; }
+output="$(sni_node third.example.com 2>&1)" || { printf '%s\n' "$output"; exit 1; }
+[[ "$output" == *'只更换本脚本的网站与证书'* && "$output" == *'SNI（serverNames）改为 third.example.com'* && "$output" == *'127.0.0.1:8443'* && "$output" != *'vless://'* ]] || { printf '%s\n' "$output"; exit 1; }
+load_metadata
+[[ "$SNI" == third.example.com && "$(self_state domain)" == third.example.com ]]
+[[ "$(sha256sum "$CONFIG")" == "$panel_config" && ! -f "$TEST_DIR/units/active-xray" ]]
+grep -qF 'server_name third.example.com;' "$SELF_SITE" && self_file_owned "$SELF_SITE" && self_file_owned "$SELF_DIR/state.json"
+jq -e '.inbounds[0].streamSettings.realitySettings.serverNames == ["third.example.com"] and .inbounds[0].settings.clients[0].id == "00000000-0000-4000-8000-000000000000"' "$(good_config_file)" >/dev/null
+[[ "$(stat -c %a "$(good_config_file)")" == 600 && -z "$(find "$SELF_DIR/work" -name 'domain-backup.*')" ]]
+# 托管状态：面板节点仍用旧 SNI 时提示；面板改好后显示一致。
+[[ "$(handoff_sni_report 2>&1)" == *'other.example.com，与网站域名 third.example.com 不一致'* ]]
+jq '.inbounds[0].streamSettings.realitySettings.serverNames = ["third.example.com"]' "$CONFIG" > "$CONFIG.new" && mv "$CONFIG.new" "$CONFIG"
+[[ "$(handoff_sni_report 2>&1)" == *'与网站域名 third.example.com 一致'* ]]
+[[ "$(sni_node third.example.com 2>&1)" == *'域名未改变'* ]]
+# 已保存的可用配置无法改用新域名时删除它（收回改用 --rebuild），域名仍完成切换。
+printf '{}\n' > "$(good_config_file)"; chmod 600 "$(good_config_file)"
+self_domain_handoff_apply fourth.example.com > "$TEST_DIR/handoff-domain.log" 2>&1 || { cat "$TEST_DIR/handoff-domain.log"; exit 1; }
+[[ ! -e "$(good_config_file)" && "$(< "$TEST_DIR/handoff-domain.log")" == *'takeback --rebuild'* ]]
+load_metadata; [[ "$SNI" == fourth.example.com ]]
+# 恢复本脚本管理的配置，供后续测试使用。
+jq '.inbounds[0].streamSettings.realitySettings.serverNames = ["fourth.example.com"]' "$script_config" > "$CONFIG"
+rm -f -- "$(handoff_file)"; touch "$TEST_DIR/units/active-xray"
 # hook 缺失不能仅凭旧的 dry-run 记录报续期正常。
 mv "$SELF_DIR/acme/renewal-hooks/deploy/reload-nginx" "$SELF_DIR/work/hook-backup"
 if self_renew_ready >/dev/null 2>&1; then echo '缺失 hook 不应通过检查'; exit 1; fi
