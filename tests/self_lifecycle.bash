@@ -193,6 +193,13 @@ load_metadata
 [[ "$(sha256sum "$SELF_WEB/index.html")" == "$old_page" ]]
 address_node domain >/dev/null; load_metadata
 [[ "$(< "$LINK_FILE")" == *'@other.example.com:443?'* ]]
+# 未托管但面板程序在运行：换域名在输入与预检之前就被拒绝。
+(
+    other_xray_managers() { printf 'mmw-agent '; }
+    self_dns_precheck() { touch "$TEST_DIR/precheck-ran"; }
+    output="$( (change_self_domain third.example.com) 2>&1)" && exit 1
+    [[ "$output" == *'面板等 Xray 管理程序正在运行'* && "$(self_state domain)" == other.example.com && ! -e "$TEST_DIR/precheck-ran" ]] || { printf '%s\n' "$output"; exit 1; }
+)
 # 托管中更换自有域名：只换证书、站点、安装记录与已保存的可用配置；面板的 Xray 配置与服务不变；失败回滚。
 show_node >/dev/null
 script_config="$TEST_DIR/script-config.json"; cp -a "$CONFIG" "$script_config"
@@ -224,6 +231,8 @@ jq -e '.inbounds[0].streamSettings.realitySettings.serverNames == ["third.exampl
 jq '.inbounds[0].streamSettings.realitySettings.serverNames = ["third.example.com"]' "$CONFIG" > "$CONFIG.new" && mv "$CONFIG.new" "$CONFIG"
 [[ "$(handoff_sni_report 2>&1)" == *'与网站域名 third.example.com 一致'* ]]
 [[ "$(sni_node third.example.com 2>&1)" == *'域名未改变'* ]]
+# 托管中面板程序运行是正常状态，换网站域名不受“面板运行时拒绝”的限制。
+( other_xray_managers() { printf 'mmw-agent '; }; [[ "$(sni_node third.example.com 2>&1)" == *'域名未改变'* ]] )
 # 托管中：确认 DNS 安全基线允许执行（换 IP 后使用），完整安全检查仍拒绝。
 rm -f "$SELF_DIR/security-dns.json"
 security_check --accept-dns > "$TEST_DIR/accept.log" 2>&1 || { cat "$TEST_DIR/accept.log"; exit 1; }

@@ -15,6 +15,7 @@ ensure_dns_tool() { :; } # 此测试使用下方的 DNS 回复替身，不访问
 chown() { :; }
 public_ipv4() { printf '203.0.113.1'; }
 DNS_CASE=valid
+DNS_RETRY_DELAY=0
 self_dns_query() {
     case "$DNS_CASE" in
         NXDOMAIN|SERVFAIL|REFUSED) printf ';; status: %s, id: 1\n' "$DNS_CASE"; return 0 ;;
@@ -51,6 +52,44 @@ done
 DNS_CASE=wrong
 output="$(self_dns_check node.example.com 2>&1 || true)"
 [[ "$output" == *'203.0.113.2'*'203.0.113.1'* ]]
+# 网络超时重试：偶发超时后成功即通过；持续超时共尝试 3 次；记录错误不重试。
+(
+    flaky_query() { printf '%s\n' "$*" >> "$TEST_DIR/dns-attempts"; [[ -f "$TEST_DIR/dns-attempts.ok" ]] || { touch "$TEST_DIR/dns-attempts.ok"; return 9; }; }
+    real_query="$(declare -f self_dns_query)"
+    eval "${real_query/self_dns_query/base_dns_query}"
+    self_dns_query() { flaky_query "$@" || return 9; base_dns_query "$@"; }
+    DNS_CASE=valid; rm -f "$TEST_DIR/dns-attempts" "$TEST_DIR/dns-attempts.ok"
+    output="$(self_dns_checked_query 1.1.1.1 node.example.com A 2>&1)"
+    [[ "$output" == *'203.0.113.1'* && "$(wc -l < "$TEST_DIR/dns-attempts")" == 2 ]]
+)
+(
+    self_dns_query() { printf 'x\n' >> "$TEST_DIR/dns-timeouts"; return 9; }
+    rm -f "$TEST_DIR/dns-timeouts"
+    output="$(self_dns_checked_query 8.8.8.8 node.example.com AAAA 2>&1)" && exit 1
+    [[ "$output" == *'8.8.8.8 查询 node.example.com 的 AAAA 记录未完成（已尝试 3 次）'* && "$(wc -l < "$TEST_DIR/dns-timeouts")" == 3 ]]
+    self_dns_query() { printf 'x\n' >> "$TEST_DIR/dns-nx"; printf ';; status: NXDOMAIN, id: 1\n'; }
+    rm -f "$TEST_DIR/dns-nx"
+    output="$(self_dns_checked_query 8.8.8.8 node.example.com A 2>&1)" && exit 1
+    [[ "$output" == *'NXDOMAIN'* && "$(wc -l < "$TEST_DIR/dns-nx")" == 1 ]]
+)
+# 诊断不得显示内部通过标记（一个解析器通过、另一个失败时也一样）。
+for DNS_CASE in wrong resolver-error; do
+    output="$(self_dns_check node.example.com 2>&1 || true)"; [[ -n "$output" && "$output" != *vless-dns-verified* ]]
+done
+(
+    self_dns_resolver_check() { printf '解析器 %s 附加输出\n' "$3" >&2; }
+    if output="$(self_dns_check node.example.com 2>&1)"; then exit 1; fi
+    [[ "$output" == *'附加输出'* && "$output" != *vless-dns-verified* ]]
+)
+# Bash 5.0 不能 wait 较早的进程替换（返回 127）：结论只看检查输出，不受 wait 退出码影响。
+(
+    wait() { return 127; }
+    DNS_CASE=valid; self_dns_check node.example.com
+    for DNS_CASE in wrong cname ipv6 resolver-error; do
+        if output="$(self_dns_check node.example.com 2>&1)"; then echo "Bash 5.0 下 DNS 应拒绝 $DNS_CASE"; exit 1; fi
+        [[ "$output" != *vless-dns-verified* ]]
+    done
+)
 DNS_CASE=valid
 PORT=443; SNI=node.example.com; SERVER_IP=203.0.113.1; NODE_NAME=Test; PUBLIC_KEY=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB; SHORT_ID=0123456789abcdef
 NODE_MODE=self; VLESS_DECRYPTION=none

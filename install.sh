@@ -6,7 +6,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION='2.9.4'
+SCRIPT_VERSION='2.10.0'
 SCRIPT_PATH="${BASH_SOURCE[0]}"
 XRAY_API='https://api.github.com/repos/XTLS/Xray-core/releases'
 XRAY_BIN='/usr/local/bin/xray'
@@ -1050,6 +1050,13 @@ handoff_guard() {
     handoff_active || return 0
     fail "节点已交给面板托管：$1会与面板冲突，已拒绝。节点请在面板中修改，客户端使用面板的订阅；如需收回由本脚本管理，先在面板中删除这台服务器，或停止面板程序（如 systemctl stop mmw-agent），再运行 $(cmd_name) takeback。"
 }
+# 未交给面板、但面板等管理程序正在运行：它会同时改写节点配置，本脚本的修改可能失败或被覆盖，拒绝执行。
+panel_running_guard() {
+    handoff_active && return 0
+    local managers
+    managers="$(other_xray_managers)"
+    [[ -z "$managers" ]] || fail "面板等 Xray 管理程序正在运行：${managers% }。它会同时改写节点配置，本次修改可能失败或被覆盖，已拒绝，未做任何修改。请二选一：交给面板管理时运行 $(cmd_name) handoff，之后在面板中修改；继续由本脚本管理时先停止面板程序（如 systemctl stop mmw-agent），再重试。"
+}
 # 端口由本脚本 xray.service 的主进程监听（面板的外置模式也会这样运行它自己的配置）。
 own_xray_listening() {
     local names main_pid
@@ -1104,7 +1111,7 @@ handoff_status() {
     else
         warn "端口监听：TCP $PORT 由 ${names:-未知程序 }占用，不是面板程序"
     fi
-    if [[ -z "$(other_xray_managers)" ]]; then warn '未发现正在运行的面板程序：节点可能不可用。'; fi
+    if [[ -z "$(other_xray_managers)" ]]; then handoff_manager_missing_report "$manager"; fi
     local current_ip
     current_ip="$(public_ipv4 2>/dev/null || true)"
     if [[ -n "$current_ip" && "$current_ip" != "$SERVER_IP" ]]; then
@@ -1118,6 +1125,22 @@ handoff_status() {
         cert_status
     fi
     say '客户端请使用面板的订阅；本脚本保存的链接已失效。'
+}
+# 托管中面板程序没有运行：区分“已停止”（服务仍在）与“已卸载”（服务文件不存在），并给出处理方式。
+handoff_manager_missing_report() {
+    local recorded="$1" name installed=''
+    for name in $recorded; do
+        if systemctl cat "$name.service" >/dev/null 2>&1; then installed+="$name "; fi
+    done
+    if [[ -n "$installed" ]]; then
+        warn "面板程序已停止：${installed% }。节点暂时没有程序运行。"
+        say "  启动它（如 systemctl start ${installed%% *}），或不再使用面板时运行 $(cmd_name) takeback 收回由本脚本管理。"
+    elif [[ -n "$recorded" ]]; then
+        warn "面板程序已从这台 VPS 卸载（${recorded} 的服务文件不存在）：节点没有程序运行。"
+        say "  不再使用面板时运行 $(cmd_name) takeback 收回由本脚本管理（提示没有可用配置时加 --rebuild）；仍要使用面板，请在面板中重新接入这台服务器并切换为内联 Xray。"
+    else
+        warn '未发现正在运行的面板程序：节点可能不可用。'
+    fi
 }
 # 托管中（自有域名）：面板写入的配置里，以本机网站为目标的 REALITY 入站是否使用当前网站域名作为 SNI。
 handoff_sni_report() {
@@ -1296,17 +1319,14 @@ restore_config_node() {
     [[ $# == 0 || ( $# == 1 && "$1" == --yes ) ]] || fail "用法：$(cmd_name) restore-config [--yes]"
     load_metadata
     handoff_guard '恢复本脚本的配置'
-    local good managers unit=vless-reality-restore
+    panel_running_guard
+    local good unit=vless-reality-restore
     good="$(good_config_file)"
     [[ -f "$good" && ! -L "$good" ]] || fail '尚未保存可用配置：本脚本成功修改节点，或运行 status / show 时会自动保存。'
     [[ -z "$(config_integrity_problems "$good" nogood)" ]] || fail '已保存的可用配置与安装记录不一致，未恢复。'
     if [[ -z "$(config_integrity_problems "$CONFIG"; config_mode_problem)" ]] && ! config_has_foreign "$CONFIG"; then
         ok '当前配置与安装记录一致，也没有其他程序写入的内容，无需恢复。'
         return 0
-    fi
-    managers="$(other_xray_managers)"
-    if [[ -n "$managers" ]]; then
-        warn "其他 Xray 管理程序正在运行：${managers% }。恢复后它可能再次改写配置，建议先停止它（例如 systemctl stop mmw-agent）。"
     fi
     say '将恢复最近一次确认可用的配置：UUID、密钥、端口等节点参数不变，去掉其他程序写入的内容，并重启 Xray。'
     if [[ "${1:-}" != --yes ]]; then
@@ -1367,11 +1387,35 @@ cmd_name() {
     if shortcut_is_ours; then printf 'vless-reality'; else printf 'bash %s' "$MANAGER"; fi
 }
 
+# 已安装（不论是否运行）的面板等 Xray 管理程序。
+installed_xray_managers() {
+    systemctl list-unit-files --type=service --no-legend --plain 2>/dev/null \
+        | awk '{sub(/[.]service$/, "", $1); print $1}' | grep -iE "$XRAY_MANAGER_PATTERN" | sort -u | tr '\n' ' ' || true
+}
+# Xray 配置目录已存在但不是本脚本创建的（常见于先接入面板、面板写入了内联 Xray 配置）：说明来源和处理步骤，不做任何修改。
+foreign_config_dir_fail() {
+    local inbounds='' running installed agent
+    if [[ -f "$CONFIG" && ! -L "$CONFIG" ]]; then
+        inbounds="$(jq -r '[.inbounds[]? | "\(.protocol // "?"):\(.port // "?")"] | join("、")' "$CONFIG" 2>/dev/null || true)"
+    fi
+    running="$(other_xray_managers)"; installed="$(installed_xray_managers)"
+    warn "$CONFIG_DIR 已存在，且不是本脚本创建的${inbounds:+（其中的节点：$inbounds）}。为保护现有配置，已停止，未做任何修改。"
+    if [[ -n "$running$installed" ]]; then
+        say "  这台 VPS 已接入面板等 Xray 管理程序（${running:+正在运行：${running% }}${running:+${installed:+；}}${installed:+已安装：${installed% }}），该目录多半是面板写入的配置。"
+    fi
+    say '  如要改用本脚本搭建节点：'
+    say '    1. 在面板中记下这台服务器上节点的设置，再删除这些节点或这台服务器（运行中的节点会中断）；'
+    agent="${running:-$installed}"; agent="${agent%% *}"
+    if [[ -n "$agent" ]]; then say "    2. 停止面板程序：systemctl stop $agent；"; else say '    2. 确认没有其他程序在使用这个目录；'; fi
+    say "    3. 备份并移走该目录（不要直接删除）：mv $CONFIG_DIR /root/xray-backup-\$(date +%Y%m%d)；"
+    say "    4. 重新运行安装。之后如要交给面板管理，再启动面板程序、切换为内联 Xray，并运行 $(cmd_name) handoff。"
+    exit 1
+}
 check_install_eligibility() {
     if [[ -f "$MARKER" && -f "$CONFIG" ]]; then
         fail "检测到本脚本已经安装节点，请运行 $(cmd_name) 打开管理菜单。"
     fi
-    [[ ! -e "$CONFIG_DIR" && ! -L "$CONFIG_DIR" ]] || fail "$CONFIG_DIR 已存在；为保护现有配置，已停止。"
+    [[ ! -e "$CONFIG_DIR" && ! -L "$CONFIG_DIR" ]] || foreign_config_dir_fail
     [[ ! -e "$SERVICE" && ! -L "$SERVICE" ]] || fail "$SERVICE 已存在；为保护现有服务，已停止。"
     [[ ! -e "$XRAY_BIN" && ! -L "$XRAY_BIN" ]] || fail "$XRAY_BIN 已存在；为保护现有安装，已停止。"
     if command -v systemctl >/dev/null 2>&1 && systemctl cat xray.service >/dev/null 2>&1; then
@@ -2124,7 +2168,10 @@ run_node_job() {
     shift 2
     # 传输切换的恢复任务本身用于处理未完成记录，其余任务须等待恢复完成。
     if transport_pending && [[ "$1" != __transport-recover ]]; then transport_pending_message; return 3; fi
-    [[ "$1" == __transport-recover || "$1" == __self-domain-handoff ]] || handoff_guard '修改节点'
+    if [[ "$1" != __transport-recover && "$1" != __self-domain-handoff ]]; then
+        handoff_guard '修改节点'
+        panel_running_guard
+    fi
     need_command systemd-run
     script_path="$(readlink -f -- "$SCRIPT_PATH")" || fail '无法找到当前管理脚本。'
     [[ -f "$script_path" && -r "$script_path" ]] || fail '当前管理脚本不是可读取的普通文件。'
@@ -2160,6 +2207,7 @@ transport_command() {
         fi
         if [[ "$action" == status || ! -t 0 ]]; then return 0; fi
         handoff_guard '切换节点传输'
+        panel_running_guard
         read -r -p '切换传输 [tcp / xhttp / 回车取消]：' action || return 0
         [[ -n "$action" ]] || return 0
     fi
@@ -2474,6 +2522,7 @@ port_node() {
     [[ $# -le 1 ]] || fail "用法：$(cmd_name) port [新端口]"
     load_metadata
     handoff_guard '修改节点'
+    panel_running_guard
     local port old_port="$PORT" unit=vless-reality-port
     read_new_port "${1:-}"
     port="$NEW_PORT"
@@ -2489,6 +2538,7 @@ sni_node() {
     load_metadata
     if [[ "$NODE_MODE" == self ]]; then change_self_domain "$@"; return; fi
     handoff_guard '修改节点'
+    panel_running_guard
     local new unit=vless-reality-sni
     # 自动优选在前台测速并显示结果，后台任务只提交已选定的域名。
     read_new_sni "${1:-}" || return 0
@@ -2526,6 +2576,7 @@ update_node() {
     [[ $# -le 1 ]] || fail "用法：$(cmd_name) update [版本，如 v26.1.18]"
     load_metadata
     handoff_guard '修改节点'
+    panel_running_guard
     local before after target='' unit=vless-reality-update
     before="$(installed_version)"
     if [[ -n "${1:-}" && "$1" != latest ]]; then
@@ -2553,6 +2604,7 @@ update_menu() {
     need_root
     load_metadata
     handoff_guard '修改节点'
+    panel_running_guard
     local answer
     say "当前 Xray 版本：$(installed_version || true)"
     say '可用版本见 https://github.com/XTLS/Xray-core/releases（只接受正式稳定版）。'
@@ -3074,13 +3126,19 @@ ensure_dns_tool() {
     fi
     need_command dig
 }
+DNS_QUERY_TRIES=3 DNS_RETRY_DELAY=1
 self_dns_query() { dig "@$1" "$2" "$3" +time=4 +tries=1 +noall +answer +comments; }
 self_dns_checked_query() {
-    local resolver="$1" domain="$2" type="$3" output status=UNKNOWN reason
-    if ! output="$(self_dns_query "$resolver" "$domain" "$type" 2>&1)"; then
-        warn "失败：$resolver 查询 $domain 的 $type 记录未完成；请检查 VPS 的 DNS 网络连通性或稍后重试。" >&2
-        return 1
-    fi
+    local resolver="$1" domain="$2" type="$3" output status=UNKNOWN reason attempt
+    # 查询未完成（超时、丢包等网络问题）时重试，最多 DNS_QUERY_TRIES 次；查到的记录本身有误（IP 不符、AAAA、CNAME、NXDOMAIN 等）时不重试。
+    for (( attempt = 1; ; attempt++ )); do
+        if output="$(self_dns_query "$resolver" "$domain" "$type" 2>&1)"; then break; fi
+        if (( attempt >= DNS_QUERY_TRIES )); then
+            warn "失败：$resolver 查询 $domain 的 $type 记录未完成（已尝试 $attempt 次）；请检查 VPS 的 DNS 网络连通性或稍后重试。" >&2
+            return 1
+        fi
+        sleep "$DNS_RETRY_DELAY"
+    done
     if [[ "$output" =~ status:[[:space:]]*([A-Z]+) ]]; then status="${BASH_REMATCH[1]}"; fi
     case "$status" in
         NOERROR) printf '%s\n' "$output"; return 0 ;;
@@ -3120,12 +3178,16 @@ self_dns_check() (
     pids+=("$!"); fds+=("$first_fd")
     exec {second_fd}< <(exec 7>&- 8>&- 9>&-; if self_dns_resolver_check "$domain" "$ip" 8.8.8.8 2>&1; then printf 'vless-dns-verified\n'; else exit 1; fi) || return 1
     pids+=("$!"); fds+=("$second_fd")
+    # 以输出判定：只有检查全部通过才会在最后写出通过标记。Bash 5.0 不能 wait 较早的进程替换（返回 127），
+    # 因此不依赖 wait 的退出码；wait 只用于回收进程。诊断中不显示内部标记。
     for index in 0 1; do
         output=''
         IFS= read -r -d '' output <&"${fds[index]}" || true
-        if wait "${pids[index]}" && [[ "$output" == $'vless-dns-verified\n' ]]; then :;
+        wait "${pids[index]}" 2>/dev/null || true
+        if [[ "$output" == $'vless-dns-verified\n' ]]; then :;
         elif (( result == 0 )); then
             result=1
+            output="${output//vless-dns-verified$'\n'/}"
             if [[ -n "$output" ]]; then diagnostic="$output";
             else printf -v diagnostic '失败：%s 的 DNS 检查未完整执行，请重试。\n' "${resolvers[index]}"; fi
         fi
@@ -3137,6 +3199,28 @@ self_dns_precheck() {
     valid_host "$1" || { warn '失败：只填完整域名，不要带 https://、端口、路径或空格。' >&2; return 1; }
     ensure_dns_tool || return 1
     self_dns_check "$1"
+}
+# 自有域名模式需要 Nginx ≥ 1.19.4（ssl_reject_handshake 拒绝未知 SNI）。在询问域名前，按已安装版本或软件源候选版本提前拦截，
+# 避免旧系统（如 Ubuntu 20.04/22.04、Debian 11 的 1.18）走到申请证书后才失败。无法得知版本时交给部署阶段的原有检查。
+SELF_NGINX_MIN=1.19.4
+self_nginx_known_version() {
+    local version=''
+    if command -v nginx >/dev/null 2>&1; then
+        version="$(nginx -v 2>&1 | sed -n 's|.*nginx/\([0-9][0-9.]*\).*|\1|p')"
+    elif command -v apt-cache >/dev/null 2>&1; then
+        version="$(LC_ALL=C apt-cache policy nginx 2>/dev/null | sed -n 's/^[[:space:]]*Candidate:[[:space:]]*\([^[:space:]]*\).*/\1/p' | sed -n 1p)"
+        version="${version#*:}"
+        [[ "$version" =~ ^[0-9] ]] || version=''
+    fi
+    printf '%s' "$version"
+}
+self_nginx_version_gate() {
+    local version
+    version="$(self_nginx_known_version)"
+    [[ -n "$version" ]] || return 0
+    command -v dpkg >/dev/null 2>&1 || return 0
+    dpkg --compare-versions "$version" ge "$SELF_NGINX_MIN" && return 0
+    fail "自有域名模式需要 Nginx ≥ $SELF_NGINX_MIN，本系统可用的 Nginx 为 $version（Ubuntu 20.04/22.04、Debian 11 均为 1.18）；未做任何修改。请改用 Debian 12/13 或 Ubuntu 24.04 及以上，或选择菜单 1 安装普通 REALITY。"
 }
 # 仅交互安装/更换自有域名使用；CLI 显式参数保持无人值守语义，仍须通过部署前预检。
 self_prompt_domain() {
@@ -3228,7 +3312,7 @@ self_preflight() {
 self_nginx_write() {
     local domain="$1" tls="${2:-yes}" http_domain="${3:-$1}" escaped="${1//./\\.}" version h2listen='http2' h2directive='' tmp
     version="$(nginx -v 2>&1 | sed -n 's|.*nginx/\([0-9.]*\).*|\1|p')"
-    dpkg --compare-versions "$version" ge 1.19.4 || return 1
+    dpkg --compare-versions "$version" ge "$SELF_NGINX_MIN" || return 1
     if dpkg --compare-versions "$version" ge 1.25.1; then h2listen=''; h2directive='http2 on;'; fi
     local limit rate conn req limit_zones='' limit_server='' site_location
     site_location='location / { limit_except GET HEAD { deny all; } try_files $uri $uri/ =404; }'
@@ -4104,6 +4188,7 @@ install_self() (
     [[ $# -le 7 ]] || fail '用法：install-self [域名] [cloudflare|http] [邮箱] [名称] [TFO:on|off] [加密:on|off] [模式]'
     [[ $# -lt 7 || "${6:-off}" == on ]] || fail '指定加密模式时须同时开启 VLESS Encryption。'
     NODE_MODE=self
+    self_nginx_version_gate
     local domain="${1:-}" method="${2:-}" email="${3:-}" name="${4:-Reality-Self}" tfo="${5:-off}" enc="${6:-off}" mode="${7:-native}" answer args=()
     if [[ -z "$domain" ]]; then
         [[ -t 0 ]] || fail '请指定自有域名。'
@@ -4499,6 +4584,7 @@ check_self() {
 }
 change_self_domain() {
     local domain="${1:-}" handoff=0
+    panel_running_guard
     if handoff_active; then
         handoff=1
         say '节点已交给面板托管：只更换本脚本的网站与证书，不修改 Xray 配置（Xray 由面板运行）。'
