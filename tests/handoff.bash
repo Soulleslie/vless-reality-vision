@@ -27,6 +27,7 @@ systemctl() {
             flag start-fails || touch "$STATE/xray-active" ;;
         stop) rm -f "$STATE/xray-active"; touch "$STATE/stopped-$unit" ;;
         show) printf '%s\n' 4242 ;;
+        cat) [[ "$unit" == mmw-agent.service ]] && flag agent-unit ;;
         *) return 1 ;;
     esac
 }
@@ -243,4 +244,30 @@ load_metadata
 [[ "$(status_node 2>&1)" != *'公网 IPv4 已变化'* ]]
 [[ -z "$(find "$CONFIG_DIR" -name '.marker.*')" ]]
 unset TEST_PUBLIC_IP
-printf '面板托管：拒绝条件、停用与记录、托管状态显示、冲突操作拦截、收回的拒绝/回滚/成功、无可用配置时重建，托管前提醒与本脚本用户缺失检测、可用配置保留、面板外置模式收回与托管中换 IP 测试通过\n'
+
+# 11. 未托管但面板程序在运行：修改节点的命令一律拒绝（不启动后台任务、不改配置）；面板程序停止后照常执行。
+fixture; touch "$STATE/agent"
+before="$(sha256sum "$CONFIG" "$MARKER" "$LINK_FILE")"
+for command in 'port_node 8443' uuid_node rotate_keys_node 'tfo_node on' 'vlessenc_node on' 'sni_node www.example.org' \
+    'transport_command xhttp' 'restore_config_node --yes' 'update_node' 'update_menu'; do
+    # shellcheck disable=SC2086
+    output="$( (${command}) 2>&1 </dev/null)" && { echo "面板运行时应拒绝：$command"; exit 1; }
+    [[ "$output" == *'面板等 Xray 管理程序正在运行：mmw-agent'*'handoff'*'systemctl stop mmw-agent'* ]] || { echo "$command：$output"; exit 1; }
+done
+[[ "$(sha256sum "$CONFIG" "$MARKER" "$LINK_FILE")" == "$before" && ! -s "$JOB_LOG" ]]
+# 只读查看与只改链接/名称的操作不受影响。
+[[ "$(transport_command status 2>&1)" == *'当前传输'* ]]
+rename_node 新名称 >/dev/null 2>&1
+rm -f "$STATE/agent"
+( uuid_node ) >/dev/null 2>&1 || true
+grep -q '__uuid-apply' "$JOB_LOG"
+
+# 12. 托管中面板程序没在运行：区分已停止（服务仍在）与已卸载（服务文件不存在）。
+fixture; touch "$STATE/agent"; handoff_node --yes >/dev/null 2>&1; rm -f "$STATE/agent"
+touch "$STATE/agent-unit"
+output="$(status_node 2>&1)"
+[[ "$output" == *'面板程序已停止：mmw-agent'*'systemctl start mmw-agent'*'takeback'* ]] || { printf '%s\n' "$output"; exit 1; }
+rm -f "$STATE/agent-unit"
+output="$(status_node 2>&1)"
+[[ "$output" == *'面板程序已从这台 VPS 卸载（mmw-agent 的服务文件不存在）'*'takeback'*'--rebuild'* && "$output" != *'已停止'* ]] || { printf '%s\n' "$output"; exit 1; }
+printf '面板托管：拒绝条件、停用与记录、托管状态显示、冲突操作拦截、收回的拒绝/回滚/成功、无可用配置时重建，托管前提醒与本脚本用户缺失检测、可用配置保留、面板外置模式收回、托管中换 IP、面板运行时拒绝修改与面板停止/卸载提示测试通过\n'

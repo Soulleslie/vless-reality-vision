@@ -8,6 +8,7 @@ if [[ "${1:-}" == --interactive-* ]]; then
     APT_HISTORY=/nonexistent/vless-apt-history # 测试不得读取主机的 apt 历史。
     SCRIPT_PATH="$ROOT/install.sh"
     need_root() { :; }
+    self_nginx_version_gate() { :; } # 版本拦截单独测试，不读取主机的 Nginx / 软件源。
     ensure_dependencies() { printf 'base-tools\n' >> "$VLESS_INPUT_TEST_LOG"; }
     ensure_dns_tool() { printf 'dns-tools\n' >> "$VLESS_INPUT_TEST_LOG"; }
     self_dns_check() { printf 'dns:%s\n' "$1" >> "$VLESS_INPUT_TEST_LOG"; [[ "$1" != missing.example.test ]]; }
@@ -47,6 +48,7 @@ output="$(printf '%s\n' missing.example.test new.example.test wrong.example.test
 source <(sed '$d' "$ROOT/install.sh")
 APT_HISTORY=/nonexistent/vless-apt-history # 测试不得读取主机的 apt 历史。
 need_root() { :; }
+self_nginx_version_gate() { :; } # 版本拦截在文件末尾单独测试。
 # 显式命令参数继续支持无人值守，不额外读取 stdin；仍规范化域名大小写。
 output="$(
     install_node() { printf 'cli:%s' "$*"; }
@@ -90,4 +92,32 @@ systemctl() {
 }
 if (self_cleanup > "$TEST_DIR/cleanup.log" 2>&1); then exit 1; fi
 [[ -d "$SELF_DIR" && -f "$SELF_RENEW_TIMER" && "$(< "$TEST_DIR/cleanup.log")" == *'实际禁用失败'* ]]
+# 自有域名模式在询问域名前按 Nginx 版本拦截：旧系统（1.18）不进入任何输入或部署步骤。
+(
+    source <(sed -n '/^self_nginx_version_gate() {/,/^}/p' "$ROOT/install.sh")
+    command() { if [[ "$*" == '-v nginx' ]]; then return 1; fi; builtin command "$@"; }
+    apt-cache() { printf 'nginx:\n  Installed: (none)\n  Candidate: %s\n' "$NGINX_CANDIDATE"; }
+    self_prompt_domain() { touch "$TEST_DIR/prompted"; return 1; }
+    install_node() { touch "$TEST_DIR/deployed"; }
+    NGINX_CANDIDATE=1:1.18.0-1; [[ "$(self_nginx_known_version)" == 1.18.0-1 ]] # 去掉 epoch 再比较。
+    rc=0; (self_nginx_version_gate >/dev/null 2>&1) || rc=$?; [[ "$rc" != 0 ]]
+    for NGINX_CANDIDATE in 1.18.0-0ubuntu1.4 1.18.0-6ubuntu14.6 1.19.3-1; do
+        [[ "$(self_nginx_known_version)" == "$NGINX_CANDIDATE" ]]
+        rc=0; output="$(install_self 2>&1 </dev/null)" || rc=$?
+        [[ "$rc" != 0 && "$output" == *"Nginx ≥ 1.19.4"*"$NGINX_CANDIDATE"*'未做任何修改'* ]]
+        [[ ! -e "$TEST_DIR/prompted" && ! -e "$TEST_DIR/deployed" ]]
+        rc=0; (install_self node.example.test http admin@example.test >/dev/null 2>&1) || rc=$?
+        [[ "$rc" != 0 && ! -e "$TEST_DIR/deployed" ]]
+    done
+    for NGINX_CANDIDATE in 1.19.4-1 1.22.1-9 1.24.0-2ubuntu7.1 '(none)' ''; do
+        self_nginx_version_gate
+    done
+    NGINX_CANDIDATE=1.24.0-2ubuntu7.1; install_self node.example.test http admin@example.test </dev/null >/dev/null 2>&1
+    [[ -e "$TEST_DIR/deployed" ]]; rm -f -- "$TEST_DIR/deployed"
+    # 已安装的 Nginx 以实际版本为准。
+    unset -f command
+    nginx() { printf 'nginx version: nginx/%s\n' "$NGINX_INSTALLED" >&2; }
+    NGINX_INSTALLED=1.18.0; rc=0; (self_nginx_version_gate >/dev/null 2>&1) || rc=$?; [[ "$rc" != 0 ]]
+    NGINX_INSTALLED=1.26.3; self_nginx_version_gate
+)
 printf '自有域名格式/DNS 重输、二次确认、非交互兼容、部署前拦截及回滚错误保护通过\n'
