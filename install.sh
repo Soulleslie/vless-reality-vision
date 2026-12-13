@@ -6,7 +6,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION='2.10.0'
+SCRIPT_VERSION='3.0.0'
 SCRIPT_PATH="${BASH_SOURCE[0]}"
 XRAY_API='https://api.github.com/repos/XTLS/Xray-core/releases'
 XRAY_BIN='/usr/local/bin/xray'
@@ -62,31 +62,6 @@ NEW_PORT=''
 NEW_SNI=''
 VLESS_APT_INDEX_READY=0
 VLESS_APT_INDEX_AT=0
-SNI_CANDIDATES=(
-    www.amazon.com www.samsung.com www.nvidia.com
-    digitalassets.tesla.com electronics.sony.com www.xbox.com amd.com
-    assets-xbxweb.xbox.com s7mbrstream.scene7.com d.impactradius-event.com
-    www.oracle.com acctcdn.msftauth.net cdn-dynmedia-1.microsoft.com
-    j.6sc.co lpcdn.lpsnmedia.net ds-aksb-a.akamaihd.net
-    gray-config-prod.api.arc-cdn.net img-prod-cms-rt-microsoft-com.akamaized.net
-    vscjava.gallerycdn.vsassets.io th.bing.com d2c.aws.amazon.com
-    gsp-ssl.ls.apple.com rum.hlx.page www.wowt.com www.amd.com
-    sisu.xboxlive.com cdn.userway.org assets.adobedtm.com www.tesla.com
-    catalog.gamepass.com cdnssl.clicktale.net aws.com res-1.cdn.office.net
-    www.aws.com ts3.tc.mm.bing.net beacon.gtv-pub.com
-    d3agakyjgjv5i8.cloudfront.net drivers.amd.com fpinit.itunes.apple.com
-    api.company-target.com tag-logger.demandbase.com cua-chat-ui.tesla.com
-    store-images.s-microsoft.com gray-wowt-prod.gtv-cdn.com www.sony.com
-    cdn77.api.userway.org downloadmirror.intel.com c.6sc.co
-    downloaddispatch.itunes.apple.com devblogs.microsoft.com
-    static.cloud.coveo.com a.b.cdn.console.awsstatic.com cdn.bizible.com
-    apps.mzstatic.com gray.video-player.arcpublishing.com www.xilinx.com
-    prod.us-east-1.ui.gcr-chat.marketing.aws.dev snap.licdn.com
-    gray-config-prod.api.cdn.arcpublishing.com c.s-microsoft.com
-    aadcdn.msftauth.net www.bing.com cdn.bizibly.com s.go-mpulse.net
-    publisher.liveperson.net mscom.demdex.net prod.log.shortbread.aws.dev
-    visualstudio.microsoft.com
-)
 
 if [[ -t 1 && -z "${NO_COLOR:-}" && "${TERM:-dumb}" != dumb ]]; then
     GREEN=$'\033[32m' RED=$'\033[31m' YELLOW=$'\033[33m' BOLD=$'\033[1m' RESET=$'\033[0m'
@@ -516,31 +491,13 @@ tfo_sysctl_field() {
     [[ "$value" =~ ^[0-9]+$ ]] || return 1
     printf '%s' "$value"
 }
-enable_kernel_tfo() {
-    local current original applied tmp
-    current="$(kernel_tfo_value)" || return 1
-    if tfo_sysctl_is_ours; then
-        original="$(tfo_sysctl_field original)" || return 1
-    elif [[ -e "$TFO_SYSCTL" || -L "$TFO_SYSCTL" ]]; then
-        if (( (current & 2) != 0 )); then
-            warn '内核 TFO 已由其他设置开启；沿用当前内核设置，不修改已有 sysctl 文件。' >&2
-            return 0
-        fi
-        warn "$TFO_SYSCTL 已存在且不属于本脚本，未修改。" >&2
-        return 1
-    else
-        original="$current"
+# TFO 开关已移除；旧版本开启过的节点继续显示其状态，卸载时照常清理。未开启时不显示。
+tfo_status_report() {
+    if config_tfo_enabled && kernel_tfo_server; then
+        ok 'TCP Fast Open：已开启（旧版本设置，Xray 与内核均生效）'
+    elif config_tfo_enabled || tfo_sysctl_is_ours; then
+        warn 'TCP Fast Open：旧版本留下的设置不一致（Xray 与内核未同时生效）；不影响连接，重新安装后恢复默认关闭。'
     fi
-    applied=$((current | 2))
-    tmp="$(mktemp "${TFO_SYSCTL}.XXXXXX")" || return 1
-    if ! printf '%s\n# original=%s\n# applied=%s\nnet.ipv4.tcp_fastopen = %s\n' \
-        "$TFO_TAG" "$original" "$applied" "$applied" > "$tmp" \
-        || ! chmod 644 "$tmp" || ! mv -f -- "$tmp" "$TFO_SYSCTL"; then
-        rm -f -- "$tmp"
-        return 1
-    fi
-    sysctl -q -w "net.ipv4.tcp_fastopen=$applied" >/dev/null || return 1
-    kernel_tfo_server
 }
 disable_kernel_tfo() {
     local original applied current
@@ -623,111 +580,7 @@ target_tls_ok() {
         </dev/null 2>&1 || true)"
     [[ "$output" == *'Verify return code: 0 (ok)'* && "$output" == *'TLSv1.3'* ]]
 }
-probe_target_latency() {
-    local host="$1" start end
-    start="$(date +%s%3N)" || return 1
-    target_tls_ok "$host" 5 || return 1
-    end="$(date +%s%3N)" || return 1
-    [[ "$start" =~ ^[0-9]+$ && "$end" =~ ^[0-9]+$ && "$end" -ge "$start" ]] || return 1
-    printf '%s' "$((end - start))"
-}
-# 补满 16 个探测名额，完成一个即可补下一个；不再让每批快任务等待同批最慢任务。
-sni_wait_any_supported() {
-    (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) ))
-}
-sni_wait_slot() {
-    local -n pool="$1"
-    local active pid remaining=()
-    if (( ${#pool[@]} < 16 )); then return 0; fi
-    # 旧 Bash 沿用批次等待，避免旧版 wait -n 不支持限定 PID 列表时误等其他子进程。
-    if ! sni_wait_any_supported; then
-        for pid in "${pool[@]}"; do wait "$pid" || true; done
-        pool=()
-        return 0
-    fi
-    while (( ${#pool[@]} >= 16 )); do
-        wait -n "${pool[@]}" 2>/dev/null || true
-        active=" $(jobs -pr) "
-        active="${active//$'\n'/ }"
-        remaining=()
-        for pid in "${pool[@]}"; do
-            if [[ "$active" == *" $pid "* ]]; then remaining+=("$pid");
-            else wait "$pid" 2>/dev/null || true; fi
-        done
-        pool=("${remaining[@]}")
-    done
-}
-sni_probe_round() {
-    local dir="$1" prefix="$2" label="$3" index pid submitted=0 completed reported=0
-    shift 3
-    local total=$# pids=()
-    for index in "$@"; do
-        sni_wait_slot pids
-        completed=$((submitted - ${#pids[@]}))
-        while (( reported + 16 <= completed )); do
-            (( reported += 16 ))
-            say "  已${label} $reported/$total 个域名"
-        done
-        ( exec 7>&- 8>&- 9>&-; probe_target_latency "${SNI_CANDIDATES[index]}" > "$dir/$prefix.$index" ) &
-        pids+=("$!")
-        (( submitted += 1 ))
-    done
-    for pid in "${pids[@]}"; do wait "$pid" || true; done
-    if (( reported < total )); then say "  已${label} $total/$total 个域名"; fi
-    return 0
-}
-select_fastest_sni() {
-    local first second score index line probe_dir
-    local -a all_indices=() valid_indices=() ranked=() finalists=()
-    say "正在从 VPS 并发初筛 ${#SNI_CANDIDATES[@]} 个域名（TLS 1.3 与证书校验）…"
-    probe_dir="$(mktemp -d /tmp/vless-reality-sni.XXXXXX)" || return 1
-    if ! printf '%s\n' vless-reality-setup > "$probe_dir/.vless-reality-owned"; then
-        rm -rf -- "$probe_dir"
-        return 1
-    fi
-    for ((index = 0; index < ${#SNI_CANDIDATES[@]}; index++)); do
-        all_indices+=("$index")
-    done
-    sni_probe_round "$probe_dir" result 初筛 "${all_indices[@]}"
-    for ((index = 0; index < ${#SNI_CANDIDATES[@]}; index++)); do
-        [[ -f "$probe_dir/result.$index" ]] || continue
-        first="$(< "$probe_dir/result.$index")"
-        [[ "$first" =~ ^[0-9]+$ ]] || continue
-        valid_indices+=("$index")
-    done
-    if (( ${#valid_indices[@]} == 0 )); then
-        rm -rf -- "$probe_dir"
-        return 1
-    fi
-    say "初筛通过 ${#valid_indices[@]} 个域名；正在并发复测全部可用候选…"
-    sni_probe_round "$probe_dir" result2 复测 "${valid_indices[@]}"
-    for index in "${valid_indices[@]}"; do
-        [[ -f "$probe_dir/result2.$index" ]] || continue
-        second="$(< "$probe_dir/result2.$index")"
-        [[ "$second" =~ ^[0-9]+$ ]] || continue
-        first="$(< "$probe_dir/result.$index")"
-        score=$(((first + second) / 2))
-        ranked+=("$score ${SNI_CANDIDATES[index]}")
-    done
-    rm -rf -- "$probe_dir"
-    (( ${#ranked[@]} > 0 )) || return 1
-    mapfile -t finalists < <(printf '%s\n' "${ranked[@]}" | sort -n | sed -n '1,5p')
-    say '平均握手耗时最低的候选：'
-    for line in "${finalists[@]}"; do
-        say "  ${line#* }：约 ${line%% *} ms"
-    done
-    SNI="${finalists[0]#* }"
-    ok "实测延迟最低的域名：$SNI（约 ${finalists[0]%% *} ms）"
-}
 
-show_fastest_sni() (
-    local command_name
-    for command_name in openssl timeout date sort sed mktemp; do
-        need_command "$command_name"
-    done
-    select_fastest_sni || fail '候选域名均不可用，请检查 VPS 网络或手动指定伪装域名。'
-    say '此操作只显示测速结果，不修改节点配置。'
-)
 
 generate_reality_keys() {
     local output private public
@@ -736,9 +589,6 @@ generate_reality_keys() {
     public="$(awk -F': *' '/^(Password \(PublicKey\)|PublicKey|Public key):/ {print $2; exit}' <<< "$output")"
     [[ "$private" =~ ^[A-Za-z0-9_-]{43}$ && "$public" =~ ^[A-Za-z0-9_-]{43}$ ]] || return 1
     printf '%s\n%s\n' "$private" "$public"
-}
-valid_vlessenc_mode() {
-    case "$1" in native|xorpub|random) return 0 ;; *) return 1 ;; esac
 }
 # 服务端：模式.票据时间（如 600s、300-600s）[.填充段（如 100-111-1111）…].密钥段…；
 # 客户端：模式.0rtt 或 1rtt[.填充段…].密钥段…。面板等工具会写入填充段，Xray 同样接受。
@@ -752,25 +602,6 @@ vlessenc_pair_mode() {
         fi
     done
     return 1
-}
-show_vlessenc_modes() {
-    say '  native：原始格式（默认）；适合当前 REALITY 节点。'
-    say '  xorpub：在原始格式上隐藏公钥部分。'
-    say '  random：隐藏记录头，流量外观看起来更像随机数据。'
-    say '  三种模式的客户端与服务端必须一致；切换后需重新导入链接。'
-}
-generate_vless_encryption_pair() {
-    local mode="${1:-native}" output server client
-    valid_vlessenc_mode "$mode" || return 1
-    output="$($XRAY_BIN vlessenc)" || return 1
-    server="$(awk -F '"' '/"decryption":/ {print $4; exit}' <<< "$output")"
-    client="$(awk -F '"' '/"encryption":/ {print $4; exit}' <<< "$output")"
-    [[ "$server" =~ ^mlkem768x25519plus[.]native[.]600s[.][A-Za-z0-9_-]+$ \
-        && "$client" =~ ^mlkem768x25519plus[.]native[.]0rtt[.][A-Za-z0-9_-]+$ ]] || return 1
-    # xray vlessenc 默认生成 native；三种模式共用密钥格式，必须同时修改配对的两端。
-    server="${server/.native./.$mode.}"
-    client="${client/.native./.$mode.}"
-    printf '%s\n%s\n' "$server" "$client"
 }
 
 write_marker() {
@@ -1232,7 +1063,7 @@ takeback_node() {
         say '将用最近一次确认可用的配置恢复本脚本的节点并启动 Xray（UUID、密钥不变），之后客户端改用本脚本的链接。'
     else
         say "将重建本脚本的节点：保留端口 $PORT、SNI $SNI$([[ "$NODE_MODE" == self ]] && printf '、自有域名网站和证书')，"
-        say '  生成新的 UUID、REALITY 密钥和 Short ID，使用 TCP + REALITY + Vision；VLESS Encryption 关闭（之后可用 vlessenc on 开启）。'
+        say '  生成新的 UUID、REALITY 密钥和 Short ID，使用 TCP + REALITY + Vision；VLESS Encryption 关闭。'
         warn '  旧链接全部失效，客户端需重新导入新链接。'
     fi
     if (( ! yes )); then
@@ -1642,13 +1473,13 @@ install_node() {
     need_root
     # 从第一步起登记回滚：依赖安装后若失败或取消，也会撤销本次新装的软件包。
     trap finish_install EXIT
-    [[ $# -le 6 ]] || fail "用法：$(cmd_name) install [端口] [伪装域名] [节点名称] [TFO:on|off] [VLESS加密:on|off] [模式:native|xorpub|random]"
+    [[ $# -le 3 ]] || fail "用法：$(cmd_name) install [端口] [伪装域名] [节点名称]"
     [[ -r /etc/os-release ]] || fail '无法识别系统。'
     # shellcheck source=/dev/null
     . /etc/os-release
     [[ "${ID:-}" == debian || "${ID:-}" == ubuntu ]] || fail '这个脚本仅支持 Debian 和 Ubuntu。'
     check_install_eligibility
-    local interactive=0 raw_port="${1:-}" answer default_name auto_sni=0 tfo_choice="${4:-off}" enc_choice="${5:-off}" enc_mode="${6:-native}"
+    local interactive=0 raw_port="${1:-}" answer default_name
     default_name="Reality-$(hostname -s)"
 
     if [[ -z "$raw_port" ]]; then
@@ -1663,19 +1494,14 @@ install_node() {
 
     SNI="${2:-}"
     if [[ -z "$SNI" ]]; then
-        [[ -t 0 ]] || fail '非交互运行时，请指定伪装域名或 auto。'
+        [[ -t 0 ]] || fail '非交互运行时，请指定伪装域名。'
         interactive=1
-        read -r -p 'REALITY 伪装域名（直接回车默认选实测延迟最低的域名，或输入自定义域名）：' SNI || fail '已取消输入。'
-        SNI="${SNI:-auto}"
+        while [[ -z "$SNI" ]]; do
+            read -r -p 'REALITY 伪装域名（须支持 TLS 1.3，如 www.example.com）：' SNI || fail '已取消输入。'
+        done
     fi
     SNI="${SNI,,}"
-    if [[ "$SNI" == auto ]]; then
-        auto_sni=1
-        ensure_dependencies
-        select_fastest_sni || fail '候选域名均不可用，请手动指定可从 VPS 访问的伪装域名。'
-    else
-        valid_host "$SNI" || fail '伪装域名格式不正确；只填域名，不要带 https://、端口或路径。'
-    fi
+    valid_host "$SNI" || fail '伪装域名格式不正确；只填域名，不要带 https://、端口或路径。'
 
     NODE_NAME="${3:-$default_name}"
     if (( interactive )); then
@@ -1684,38 +1510,15 @@ install_node() {
     fi
     valid_node_name "$NODE_NAME" || fail '节点名称不能为空、不能超过 64 个字符或包含换行。'
 
-    if (( interactive )); then
-        if confirm '是否开启 TCP Fast Open？默认关闭 [y/N]：'; then tfo_choice=on; fi
-    fi
-    case "$tfo_choice" in
-        on) TFO_ENABLED=1 ;;
-        off) TFO_ENABLED=0 ;;
-        *) fail 'TFO 参数必须为 on 或 off。' ;;
-    esac
-    if (( interactive )) && confirm '是否开启 VLESS Encryption？默认关闭 [y/N]：'; then
-        enc_choice=on
-    fi
-    case "$enc_choice" in on|off) ;; *) fail 'VLESS Encryption 参数必须为 on 或 off。' ;; esac
-    if [[ "$enc_choice" == on ]]; then
-        if (( interactive )); then
-            show_vlessenc_modes
-            read -r -p '选择 VLESS Encryption 模式（直接回车使用 native）：' answer || fail '已取消输入。'
-            enc_mode="${answer:-native}"
-        fi
-        valid_vlessenc_mode "$enc_mode" || fail '模式只能是 native、xorpub 或 random。'
-    elif [[ $# -ge 6 ]]; then
-        fail '指定 VLESS Encryption 模式时，必须同时开启 VLESS Encryption。'
-    fi
+    TFO_ENABLED=0; CLIENT_ENCRYPTION=none; VLESS_DECRYPTION=none
 
     if (( interactive )); then
         say
         step '—————————— 确认安装信息 ——————————'
         say "  协议：VLESS + REALITY + Vision"
         say "  端口：TCP $PORT"
-        if (( auto_sni )); then say "  SNI： $SNI:443（自动优选）"; else say "  SNI： $SNI:443"; fi
+        say "  SNI： $SNI:443"
         say "  名称：$NODE_NAME"
-        if (( TFO_ENABLED )); then say '  TFO： 开启'; else say '  TFO： 关闭'; fi
-        if [[ "$enc_choice" == on ]]; then say "  VLESS Encryption：开启（$enc_mode）"; else say '  VLESS Encryption：关闭'; fi
         warn "  请确认云安全组已放行 TCP ${PORT}，无需开放 TCP 80"
         step '————————————————————————————————'
         confirm '开始安装？[y/N]：' || { say '已取消安装。'; return 0; }
@@ -1752,13 +1555,6 @@ install_node() {
     unzip -q "$archive" xray -d "$TEMP_DIR"
     [[ -x "$TEMP_DIR/xray" || -f "$TEMP_DIR/xray" ]] || fail '安装包中没有找到 xray 程序。'
     install -m 755 "$TEMP_DIR/xray" "$XRAY_BIN"
-    if [[ "$enc_choice" == on ]]; then
-        local enc_pair=()
-        mapfile -t enc_pair < <(generate_vless_encryption_pair "$enc_mode")
-        (( ${#enc_pair[@]} == 2 )) || fail '生成 VLESS Encryption 配对参数失败；安装将回滚。'
-        VLESS_DECRYPTION="${enc_pair[0]}"
-        CLIENT_ENCRYPTION="${enc_pair[1]}"
-    fi
 
     step '[4/5] 生成 UUID、REALITY 密钥和配置…'
     if ! getent group xray >/dev/null 2>&1; then groupadd --system xray; fi
@@ -1776,9 +1572,6 @@ install_node() {
     SHORT_ID="$(openssl rand -hex 8)"
     write_config "$uuid" "$private_key"
     write_marker
-    if (( TFO_ENABLED )); then
-        enable_kernel_tfo || fail '开启内核 TCP Fast Open 失败；安装将回滚。'
-    fi
     config_ok || fail 'Xray 配置校验失败。'
 
     write_xray_service "$SERVICE" || fail '写入 Xray systemd 服务失败。'
@@ -1900,13 +1693,7 @@ status_node() {
         self_network_status
         cert_status
     elif target_tls_ok "$SNI"; then ok '伪装站点：TLS 1.3 正常'; else warn '伪装站点：当前验证失败'; fi
-    if config_tfo_enabled && kernel_tfo_server; then
-        ok 'TCP Fast Open：已开启（Xray 与内核均生效）'
-    elif config_tfo_enabled || tfo_sysctl_is_ours; then
-        warn "TCP Fast Open：设置不一致，可运行 $(cmd_name) tfo on 修复或 tfo off 关闭。"
-    else
-        say 'TCP Fast Open：未开启'
-    fi
+    tfo_status_report
 }
 
 backup_state() {
@@ -1921,19 +1708,6 @@ restore_state() {
         systemctl restart xray >/dev/null 2>&1 && wait_service 10 || return 1
     fi
     return 0
-}
-restore_tfo_snapshot() {
-    local backup="$1" old_kernel="$2" old_foreign="$3"
-    if [[ -f "$backup/tfo.sysctl" ]]; then
-        cp -a -- "$backup/tfo.sysctl" "$TFO_SYSCTL" || return 1
-    elif (( old_foreign )); then
-        :
-    elif tfo_sysctl_is_ours; then
-        rm -f -- "$TFO_SYSCTL" || return 1
-    elif [[ -e "$TFO_SYSCTL" || -L "$TFO_SYSCTL" ]]; then
-        return 1
-    fi
-    sysctl -q -w "net.ipv4.tcp_fastopen=$old_kernel" >/dev/null
 }
 commit_change() {
     local backup="$1" old_port="$2" description="$3" was_active="$4"
@@ -2071,94 +1845,6 @@ transport_recover() (
     ok '已恢复切换前的传输、配置和链接。'
 )
 
-transport_apply() (
-    need_root; self_operation_lock; load_metadata
-    [[ $# == 1 ]] || fail '用法：transport [status|tcp|xhttp]'
-    local target="$1" current path previous_path="$XHTTP_PATH" backup='' candidate marker_next pending="$CONFIG_DIR/.transport-pending"
-    local was_active=0 armed=0 rc probe_rc=0
-    case "$target" in tcp|xhttp) ;; *) fail '传输只能选择 tcp 或 xhttp。' ;; esac
-    jq -e "$TRANSPORT_JQ"' (.inbounds|length)==1 and (.inbounds[0] |
-        .protocol=="vless" and managed_transport)' "$CONFIG" >/dev/null || fail '当前配置不是本脚本支持的 TCP + Vision 或 XHTTP 节点。'
-    current="$(config_transport)" || fail '无法识别当前传输。'
-    if [[ "$target" == "$current" ]]; then ok "当前传输已是 $current。"; return 0; fi
-    transport_link_safe || fail '节点链接文件的归属或权限异常。'
-    if systemctl is-active --quiet xray; then was_active=1; fi
-    path="$XHTTP_PATH"
-    if [[ "$current" == xhttp ]]; then
-        path="$(config_xhttp_path)" || fail '无法保留当前 XHTTP Path。'
-    elif [[ -z "$path" ]]; then
-        path="$(openssl rand -hex 12)" || fail '无法生成 XHTTP 路径。'
-        [[ "$path" =~ ^[0-9a-f]{24}$ ]] || fail '随机路径生成失败。'
-        path="/$path"
-    fi
-
-    trap 'rc=$?; trap - EXIT; trap "" HUP INT TERM
-        if (( armed )) && transport_pending; then
-            if ! transport_rollback; then
-                warn "自动恢复未完成，请运行 $(cmd_name) transport recover 检查。" >&2; exit 1
-            fi
-            warn "已恢复原传输、配置和链接。" >&2
-        fi
-        if [[ -n "$backup" ]] && ! rm -rf -- "$backup"; then
-            warn "无法清理传输切换备份：$backup。请用 transport status 确认当前传输。" >&2; exit 1
-        fi
-        exit "$rc"' EXIT
-    trap 'exit 129' HUP
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-
-    backup="$(mktemp -d "$CONFIG_DIR/.change-backup.XXXXXX")" || fail '无法备份节点配置。'
-    if [[ -L "$CONFIG" ]] || ! backup_state "$backup"; then fail '无法备份节点配置。'; fi
-    if [[ -f "$LINK_FILE" ]]; then cp -a -- "$LINK_FILE" "$backup/link.txt" || fail '无法备份节点链接。'; fi
-    # Xray 根据后缀识别配置类型，暂存文件也必须使用 .json。
-    candidate="$backup/transport.json"
-    if ! jq --arg network "$target" --arg path "$path" '.inbounds[0] |= (
-        .streamSettings.network=$network |
-        if $network=="xhttp" then
-            .streamSettings.xhttpSettings={path:$path,mode:"auto"} | del(.settings.clients[].flow)
-        else
-            del(.streamSettings.xhttpSettings) | .settings.clients[].flow="xtls-rprx-vision"
-        end)' "$CONFIG" > "$candidate" \
-        || ! config_ok "$candidate" || ! chown root:xray "$candidate" || ! chmod 640 "$candidate"; then
-        fail '当前 Xray 未接受目标传输配置。请检查核心版本和配置权限。'
-    fi
-    marker_next="$backup/.vless-reality-owned"
-    if [[ "$path" != "$previous_path" ]]; then
-        XHTTP_PATH="$path"
-        marker_next="$backup/marker.next"
-        write_marker "$marker_next" || fail '无法暂存 XHTTP Path。'
-    fi
-    transport_record "$backup" "$was_active" "$marker_next" || fail '无法记录传输切换进度。'
-    sync -- "$backup"/* "$backup/.vless-reality-owned" "$backup" || fail '无法持久化恢复备份。'
-    # shellcheck disable=SC2034 # EXIT trap 检查是否已发布恢复记录。
-    armed=1
-    if ! mv -T -- "$backup" "$pending" || ! sync -- "$CONFIG_DIR"; then fail '无法发布恢复记录。'; fi
-    mv -fT -- "$pending/transport.json" "$CONFIG" || fail '无法发布节点配置。'
-    if [[ -f "$pending/marker.next" ]]; then
-        mv -fT -- "$pending/marker.next" "$MARKER" || fail '无法保存 XHTTP Path。'
-    fi
-    if (( was_active )); then
-        systemctl restart xray || fail '切换后 Xray 启动失败。'
-        wait_service 10 || fail '切换后 Xray 未正常监听。'
-        if [[ "$NODE_MODE" == self ]]; then
-            self_http_check "$SNI" 127.0.0.1 "$PORT" || fail '切换后 HTTPS 回落未通过。'
-        fi
-        self_client_probe "$SNI" 127.0.0.1 "$PORT" switch || probe_rc=$?
-        case "$probe_rc" in
-            0) ;;
-            2) fail '切换后临时验证客户端未能正常启动或退出异常。' ;;
-            3) fail '代理与本机直连都无法访问测试站点，无法验证新传输。' ;;
-            *) fail '测试站点本机直连可达，但经新传输的实际代理请求未通过。' ;;
-        esac
-    fi
-    show_node >/dev/null || fail '无法更新导入链接。'
-    if [[ "$NODE_MODE" == self ]] && self_exists; then
-        rm -f -- "$SELF_DIR/network-check.json" || fail '无法清除旧传输的网络检查记录。'
-    fi
-    transport_retire_snapshot || fail '无法完成传输切换记录的收尾。'
-    ok "已切换为 $target，导入链接已更新。"
-    if (( ! was_active )); then warn 'Xray 原为停止状态。配置已验证，实际连接需在启动后检查。'; fi
-)
 
 NODE_JOB_NOTE='此操作将重启 Xray；如果 SSH 经过此节点，连接可能中断。后台任务会继续执行，并在失败时自动回滚。建议使用 VPS 直连 SSH 或服务商控制台。'
 # 会重启 Xray 的修改都放进临时 systemd 任务：前台只负责输入、预检和结束后的结果核对；
@@ -2186,236 +1872,32 @@ node_job_failed() {
     fail "后台任务未成功完成；任务会在失败时自动恢复原状态，请查看 journalctl -u $1 确认结果。"
 }
 
+# 传输方式（TCP + Vision / XHTTP）不再提供切换；只保留查看，以及恢复旧版本中断的切换。
 transport_command() {
     need_root
-    [[ $# -le 1 ]] || fail '用法：transport [status|tcp|xhttp|recover]'
-    local action="${1:-}" current='' unit=vless-reality-transport job=()
-    if transport_pending && [[ "$action" != recover ]]; then
-        transport_pending_message
-        if [[ -n "$action" || ! -t 0 ]]; then return 3; fi
-        read -r -p '请输入 recover 恢复切换前的配置，或回车返回：' action || return 0
-        [[ "$action" == recover ]] || return 0
-    fi
-    if [[ -z "$action" || "$action" == status ]]; then
-        load_metadata
-        current="$(config_transport)" || fail '无法识别当前传输。'
-        if [[ "$current" == tcp ]]; then say '当前传输：TCP + REALITY + Vision';
-        else
-            local path
-            path="$(config_xhttp_path)" || fail '无法读取 XHTTP 路径。'
-            say "当前传输：XHTTP + REALITY（auto，路径 $path）"
-        fi
-        if [[ "$action" == status || ! -t 0 ]]; then return 0; fi
-        handoff_guard '切换节点传输'
-        panel_running_guard
-        read -r -p '切换传输 [tcp / xhttp / 回车取消]：' action || return 0
-        [[ -n "$action" ]] || return 0
-    fi
+    [[ $# -le 1 ]] || fail '用法：transport [status|recover]'
+    local action="${1:-status}" current unit=vless-reality-transport
     case "$action" in
-        tcp|xhttp) job=(__transport-apply "$action") ;;
-        recover) job=(__transport-recover) ;;
-        *) fail '用法：transport [status|tcp|xhttp|recover]' ;;
+        status)
+            if transport_pending; then transport_pending_message; return 3; fi
+            load_metadata
+            current="$(config_transport)" || fail '无法识别当前传输。'
+            if [[ "$current" == tcp ]]; then say '当前传输：TCP + REALITY + Vision';
+            else
+                local path
+                path="$(config_xhttp_path)" || fail '无法读取 XHTTP 路径。'
+                say "当前传输：XHTTP + REALITY（auto，路径 $path）"
+            fi ;;
+        recover)
+            run_node_job "$unit" '恢复运行中的节点可能重启 Xray；如果 SSH 经过此节点，连接可能中断。后台任务会继续执行。' \
+                __transport-recover || fail "传输恢复任务失败，请查看 journalctl -u $unit。"
+            ok '传输恢复任务已结束。' ;;
+        *) fail '用法：transport [status|recover]（传输方式不再支持切换）' ;;
     esac
-    run_node_job "$unit" '切换或恢复运行中的节点可能重启 Xray；如果 SSH 经过此节点，连接可能中断。后台任务会继续执行，并在失败时自动恢复。' \
-        "${job[@]}" || fail "传输任务失败，请查看 journalctl -u $unit。"
-    if [[ "$action" == recover ]]; then ok '传输恢复任务已结束。'; return 0; fi
-    [[ "$(config_transport)" == "$action" ]] || fail '任务已结束，但当前传输已改变，请查看状态。'
-    show_node
 }
 
-tfo_apply() {
-    need_root
-    self_operation_lock
-    [[ $# -eq 1 ]] || fail "用法：$(cmd_name) tfo [on|off]"
-    load_metadata
-    need_command sysctl
-    local action="${1:-}" backup old_kernel was_active=0 changed=1 old_foreign=0 rollback_ok=1
-    case "$action" in
-        on)
-            if config_tfo_enabled && kernel_tfo_server && tfo_sysctl_is_ours; then
-                ok 'TCP Fast Open 已开启。'
-                return 0
-            fi
-            ;;
-        off)
-            if ! config_tfo_enabled && ! tfo_sysctl_is_ours; then ok 'TCP Fast Open 已关闭。'; return 0; fi
-            ;;
-        *) fail "用法：$(cmd_name) tfo [on|off]" ;;
-    esac
-    old_kernel="$(kernel_tfo_value)" || fail '无法读取内核 TCP Fast Open 参数。'
-    if [[ -e "$TFO_SYSCTL" || -L "$TFO_SYSCTL" ]] && ! tfo_sysctl_is_ours; then old_foreign=1; fi
-    backup="$(mktemp -d "$CONFIG_DIR/.change-backup.XXXXXX")" || fail '无法创建配置备份。'
-    backup_state "$backup" || fail "备份节点配置失败，备份保留在 $backup。"
-    if tfo_sysctl_is_ours; then
-        cp -a -- "$TFO_SYSCTL" "$backup/tfo.sysctl" || fail "备份 TFO 设置失败，备份保留在 $backup。"
-    fi
-    if systemctl is-active --quiet xray; then was_active=1; fi
-    if (( was_active )); then
-        warn '即将重启 Xray；如果当前 SSH 经过此节点，连接可能中断。请使用 VPS 直连 SSH 操作。'
-    fi
-    if [[ "$action" == on ]]; then
-        enable_kernel_tfo || changed=0
-        if (( changed )); then
-            edit_config '(.inbounds[] | select(.protocol == "vless") | .streamSettings.sockopt.tcpFastOpen) = true' || changed=0
-        fi
-    else
-        edit_config '(.inbounds[] | select(.protocol == "vless") | .streamSettings.sockopt.tcpFastOpen) = false' || changed=0
-        if (( changed )); then disable_kernel_tfo || changed=0; fi
-    fi
-    if (( changed )) && config_ok \
-        && { (( was_active == 0 )) || { systemctl restart xray && wait_service 10; }; } \
-        && (show_node >/dev/null); then
-        rm -rf -- "$backup"
-        if [[ "$action" == on ]]; then
-            ok "TCP Fast Open 已开启（内核值 $(kernel_tfo_value)）。"
-        else
-            ok 'TCP Fast Open 已关闭；本脚本修改的内核设置已恢复。'
-        fi
-        say '新导入链接已附带 tfo=1（开启时）；请检查客户端是否识别该参数。'
-        return 0
-    fi
-    restore_tfo_snapshot "$backup" "$old_kernel" "$old_foreign" || rollback_ok=0
-    restore_state "$backup" "$was_active" || rollback_ok=0
-    if (( rollback_ok == 0 )); then
-        fail "TFO 修改失败且回滚未完成，备份保留在 $backup；请检查 Xray 服务和内核参数。"
-    fi
-    rm -rf -- "$backup"
-    fail 'TFO 修改或验证失败，已恢复原配置。'
-}
 
-tfo_node() {
-    need_root
-    [[ $# -le 1 ]] || fail "用法：$(cmd_name) tfo [on|off]"
-    load_metadata
-    handoff_guard '修改节点'
-    local action="${1:-}" unit=vless-reality-tfo
-    if [[ -z "$action" ]]; then
-        if config_tfo_enabled && kernel_tfo_server; then
-            say 'TCP Fast Open：已开启'
-            [[ -t 0 ]] || return 0
-            confirm '是否关闭 TCP Fast Open？[y/N]：' || { say '未修改。'; return 0; }
-            action=off
-        else
-            say 'TCP Fast Open：未开启'
-            [[ -t 0 ]] || return 0
-            confirm '是否开启 TCP Fast Open？默认关闭 [y/N]：' || { say '未修改。'; return 0; }
-            action=on
-        fi
-    fi
-    case "$action" in on|off) ;; *) fail "用法：$(cmd_name) tfo [on|off]" ;; esac
-    if run_node_job "$unit" "$NODE_JOB_NOTE" __tfo-apply "$action"; then
-        if [[ "$action" == on ]] && config_tfo_enabled && kernel_tfo_server; then
-            ok 'TCP Fast Open 已开启。'
-        elif [[ "$action" == off ]] && ! config_tfo_enabled && ! tfo_sysctl_is_ours; then
-            ok 'TCP Fast Open 已关闭。'
-        else
-            fail "后台任务已结束，但 TFO 状态未达到预期；请查看 journalctl -u $unit。"
-        fi
-        show_node
-    else
-        fail "TFO 后台任务失败；请查看 journalctl -u $unit。"
-    fi
-}
 
-vlessenc_apply() {
-    need_root
-    self_operation_lock
-    [[ $# -ge 1 && $# -le 2 ]] || fail '用法：vlessenc on [native|xorpub|random] 或 vlessenc off'
-    load_metadata
-    local action="$1" mode="${2:-}" current_mode='' backup was_active=0 old_port="$PORT" server_enc pair=()
-    case "$action" in on|off) ;; *) fail '用法：vlessenc on [native|xorpub|random] 或 vlessenc off' ;; esac
-    [[ "$action" == on || -z "$mode" ]] || fail '关闭加密时无需指定模式。'
-    server_enc="$(config_decryption)" \
-        || fail '无法读取服务端 VLESS Encryption 状态。'
-    current_mode="$(vlessenc_pair_mode "$server_enc" "$CLIENT_ENCRYPTION" || true)"
-    if [[ "$action" == on ]]; then
-        mode="${mode:-${current_mode:-native}}"
-        valid_vlessenc_mode "$mode" || fail '模式只能是 native、xorpub 或 random。'
-    fi
-    if [[ "$action" == on && "$current_mode" == "$mode" ]]; then
-        ok "VLESS Encryption 已开启（$mode）。"; return 0
-    fi
-    if [[ "$action" == off && "$server_enc" == none && "$CLIENT_ENCRYPTION" == none ]]; then
-        ok 'VLESS Encryption 已关闭。'; return 0
-    fi
-    if [[ "$action" == on ]]; then
-        mapfile -t pair < <(generate_vless_encryption_pair "$mode")
-        (( ${#pair[@]} == 2 )) || fail 'Xray 无法生成 VLESS Encryption 配对参数。'
-        VLESS_DECRYPTION="${pair[0]}"
-        CLIENT_ENCRYPTION="${pair[1]}"
-    else
-        VLESS_DECRYPTION=none
-        CLIENT_ENCRYPTION=none
-    fi
-    backup="$(mktemp -d "$CONFIG_DIR/.change-backup.XXXXXX")" || fail '无法创建配置备份。'
-    backup_state "$backup" || fail "备份节点配置失败，备份保留在 $backup。"
-    if systemctl is-active --quiet xray; then was_active=1; fi
-    if ! edit_config_private \
-        '($credentials | split("\n")) as $secret | (.inbounds[] | select(.protocol == "vless") | .settings.decryption) = $secret[0]' "$VLESS_DECRYPTION" \
-        || ! write_marker; then
-        restore_state "$backup" "$was_active" || fail "恢复旧配置失败，备份保留在 $backup。"
-        rm -rf -- "$backup"
-        fail '写入 VLESS Encryption 配置失败，已恢复。'
-    fi
-    if config_ok && { (( was_active == 0 )) || { systemctl restart xray && wait_service 10; }; } \
-        && (show_node >/dev/null); then
-        rm -rf -- "$backup"
-        if [[ "$action" == on ]]; then ok "VLESS Encryption 已开启（$mode）。"; else ok 'VLESS Encryption 已关闭。'; fi
-        return 0
-    fi
-    PORT="$old_port"
-    restore_state "$backup" "$was_active" || fail "VLESS Encryption 修改失败，回滚未完成；备份保留在 $backup。"
-    rm -rf -- "$backup"
-    fail 'VLESS Encryption 修改失败，已恢复原配置。'
-}
-vlessenc_node() {
-    need_root
-    [[ $# -le 2 ]] || fail "用法：$(cmd_name) vlessenc on [native|xorpub|random] 或 vlessenc off"
-    load_metadata
-    handoff_guard '修改节点'
-    local action="${1:-}" mode="${2:-}" current_mode='' answer server_enc unit='vless-reality-enc'
-    server_enc="$(config_decryption)" \
-        || fail '无法读取服务端 VLESS Encryption 状态。'
-    current_mode="$(vlessenc_pair_mode "$server_enc" "$CLIENT_ENCRYPTION" || true)"
-    if [[ -z "$action" ]]; then
-        if [[ -n "$current_mode" ]]; then
-            say "VLESS Encryption：已开启（$current_mode）"
-            [[ -t 0 ]] || return 0
-            show_vlessenc_modes
-            read -r -p '输入新模式切换；输入 off 关闭；直接回车不修改：' answer || fail '已取消输入。'
-            [[ -n "$answer" ]] || { say '未修改。'; return 0; }
-            if [[ "$answer" == off ]]; then action=off; else action=on; mode="$answer"; fi
-        else
-            say 'VLESS Encryption：未开启'
-            [[ -t 0 ]] || return 0
-            confirm '是否开启 VLESS Encryption？默认关闭 [y/N]：' || { say '未修改。'; return 0; }
-            action=on
-            show_vlessenc_modes
-            read -r -p '选择模式（直接回车使用 native）：' answer || fail '已取消输入。'
-            mode="${answer:-native}"
-        fi
-    fi
-    case "$action" in on|off) ;; *) fail "用法：$(cmd_name) vlessenc on [native|xorpub|random] 或 vlessenc off" ;; esac
-    if [[ "$action" == on ]]; then
-        mode="${mode:-${current_mode:-native}}"
-        valid_vlessenc_mode "$mode" || fail '模式只能是 native、xorpub 或 random。'
-        if [[ "$mode" == "$current_mode" ]]; then ok "VLESS Encryption 已开启（$mode）。"; return 0; fi
-    elif [[ -n "$mode" ]]; then
-        fail '关闭加密时无需指定模式。'
-    elif [[ "$server_enc" == none && "$CLIENT_ENCRYPTION" == none ]]; then
-        ok 'VLESS Encryption 已关闭。'; return 0
-    fi
-    run_node_job "$unit" "切换 VLESS Encryption 后旧客户端链接会失效。$NODE_JOB_NOTE" __vlessenc-apply "$action" "$mode" \
-        || fail "VLESS Encryption 后台任务失败；请查看 journalctl -u $unit。"
-    load_metadata
-    server_enc="$(config_decryption)"
-    if [[ "$action" == on && "$(vlessenc_pair_mode "$server_enc" "$CLIENT_ENCRYPTION" || true)" == "$mode" ]] \
-        || [[ "$action" == off && "$server_enc" == none && "$CLIENT_ENCRYPTION" == none ]]; then
-        show_node
-    else
-        fail "后台任务已结束，但加密状态未达到预期；请查看 journalctl -u $unit。"
-    fi
-}
 
 # 端口与伪装域名的输入解析和校验：前台命令（预检）与后台任务（提交前复核）共用。
 # 参数为空时交互读取；结果写入 NEW_PORT / NEW_SNI。
@@ -2431,25 +1913,18 @@ read_new_port() {
     (( NEW_PORT != PORT )) || fail '新端口与当前端口相同。'
     port_free "$NEW_PORT" || fail "本机 TCP $NEW_PORT 已被占用。"
 }
-# 返回 1 表示自动优选结果与当前域名相同，无需修改（已提示）。
+# 返回 1 表示用户取消输入（已提示）。
 read_new_sni() {
-    local new="${1:-}" old_sni="$SNI"
+    local new="${1:-}"
     if [[ -z "$new" ]]; then
         [[ -t 0 ]] || fail '非交互运行时请指定新伪装域名。'
-        read -r -p "当前 SNI $SNI，请输入新域名（回车自动优选）：" new || fail '已取消输入。'
-        new="${new:-auto}"
+        read -r -p "当前 SNI $SNI，请输入新伪装域名（回车取消）：" new || fail '已取消输入。'
+        [[ -n "$new" ]] || { say '已取消，未修改。'; return 1; }
     fi
     new="${new,,}"
-    if [[ "$new" == auto ]]; then
-        select_fastest_sni || fail '候选域名均不可用，请手动指定伪装域名。'
-        new="$SNI"
-        SNI="$old_sni"
-        if [[ "$new" == "$SNI" ]]; then ok "当前域名 $SNI 已是本次测试的最优选项，无需修改。"; return 1; fi
-    else
-        valid_host "$new" || fail '伪装域名格式不正确。'
-        [[ "$new" != "$SNI" ]] || fail '新域名与当前域名相同。'
-        target_tls_ok "$new" || fail "$new:443 未通过 TLS 1.3 与证书校验。"
-    fi
+    valid_host "$new" || fail '伪装域名格式不正确。'
+    [[ "$new" != "$SNI" ]] || fail '新域名与当前域名相同。'
+    target_tls_ok "$new" || fail "$new:443 未通过 TLS 1.3 与证书校验。"
     NEW_SNI="$new"
 }
 
@@ -2534,13 +2009,13 @@ port_node() {
 }
 sni_node() {
     need_root
-    [[ $# -le 1 ]] || fail "用法：$(cmd_name) sni [新域名|auto]"
+    [[ $# -le 1 ]] || fail "用法：$(cmd_name) sni [新域名]"
     load_metadata
     if [[ "$NODE_MODE" == self ]]; then change_self_domain "$@"; return; fi
     handoff_guard '修改节点'
     panel_running_guard
     local new unit=vless-reality-sni
-    # 自动优选在前台测速并显示结果，后台任务只提交已选定的域名。
+    # 前台检查新域名的 TLS 1.3 与证书，后台任务只提交已确认的域名。
     read_new_sni "${1:-}" || return 0
     new="$NEW_SNI"
     run_node_job "$unit" "$NODE_JOB_NOTE" __sni-apply "$new" || node_job_failed "$unit" "$?"
@@ -2649,23 +2124,6 @@ manager_update() (
     say 'Xray 未重启，节点配置、链接和证书均未改变。'
 )
 
-rename_node() {
-    need_root
-    self_operation_lock
-    [[ $# -le 1 ]] || fail "用法：$(cmd_name) rename [新名称]"
-    load_metadata
-    handoff_guard '修改本脚本的链接'
-    local new="${1:-}"
-    if [[ -z "$new" ]]; then
-        [[ -t 0 ]] || fail '非交互运行时请指定新名称。'
-        read -r -p "当前名称 $NODE_NAME，请输入新名称：" new || fail '已取消输入。'
-    fi
-    valid_node_name "$new" || fail '名称不能为空、不能超过 64 个字符或包含换行。'
-    NODE_NAME="$new"
-    write_marker
-    ok '节点名称已修改，无需重启服务。'
-    show_node
-}
 
 # 地址切换只提交安装记录和客户端链接，不修改 Xray/Nginx 或重启服务。
 commit_address_change() (
@@ -2694,68 +2152,16 @@ commit_address_change() (
     ok '客户端连接地址已更新，服务无需重启；请重新导入下面的新链接。'
     cat "$backup/link-output.txt"
 )
+# 连接地址模式（IP 或域名）在安装时确定，不再切换；VPS 公网 IP 变化时用 addr refresh 更新记录与链接。
 address_node() (
     need_root
-    [[ $# -le 2 ]] || fail "用法：$(cmd_name) addr [ip|domain [连接域名]|refresh]"
+    [[ $# -le 1 ]] || fail "用法：$(cmd_name) addr [refresh]"
     load_metadata
-    if [[ "${1:-}" != refresh ]]; then
-        handoff_guard "修改本脚本的连接地址和链接（托管中只允许 $(cmd_name) addr refresh 更新记录的公网 IPv4）"
-    fi
-    local action="${1:-}" domain="${2:-}" answer ip
-    if [[ -z "$action" ]]; then
-        client_address_status
-        say "REALITY SNI：$SNI（切换连接地址不会修改它）"
-        [[ -t 0 ]] || return 0
-        say '  1. 连接地址改用公网 IP'
-        say '  2. 连接地址改用域名'
-        say '  3. 刷新公网 IP（保持当前地址模式）'
-        say ' 00. 返回'
-        while true; do
-            read -r -p '请选择 [1-3，回车返回]：' answer || return 0
-            case "$answer" in
-                1) action=ip; break ;; 2) action=domain; break ;;
-                3) refresh_ip; return ;; ''|00|0|q|Q) return 0 ;;
-                *) warn '请选择 1、2、3 或回车返回。' ;;
-            esac
-        done
-    fi
-    action="${action,,}"
-    if [[ "$action" == refresh ]]; then
-        [[ -z "$domain" ]] || fail "用法：$(cmd_name) addr refresh"
-        refresh_ip; return
-    fi
-    case "$action" in ip|domain) ;; *) fail "用法：$(cmd_name) addr [ip|domain [连接域名]|refresh]" ;; esac
-    [[ "$action" != ip || -z "$domain" ]] || fail 'IP 模式会自动获取本机公网 IPv4，无需另填地址。'
-    if [[ "$action" == domain && "$NODE_MODE" == external && -z "$domain" ]]; then
-        domain="$ADDR_DOMAIN"
-        if [[ -t 0 ]]; then
-            read -r -p "自己的连接域名（A 直连 VPS；回车沿用 ${domain:-未设置}；不要填第三方 SNI）：" answer || fail '已取消。'
-            domain="${answer:-$domain}"
-        fi
-        [[ -n "$domain" ]] || fail '普通模式请提供自己的连接域名，例如 addr domain node.example.com。'
-    fi
-    self_operation_lock
-    load_metadata
-    ip="$(public_ipv4)" || fail '无法查询本机公网 IPv4，未修改。'
-    valid_ipv4 "$ip" || fail '公网 IPv4 格式无效，未修改。'
-    if [[ "$action" == domain ]]; then
-        domain="${domain,,}"
-        if [[ "$NODE_MODE" == self ]]; then
-            [[ -z "$domain" || "$domain" == "$SNI" ]] || fail '自有域名模式沿用当前 SNI；更换站点域名请使用 sni 命令。'
-            domain="$SNI"
-        fi
-        valid_host "$domain" || fail '连接域名格式不正确，未修改。'
-        ensure_dns_tool
-        self_dns_check "$domain" || fail '连接域名未直连当前 VPS，未修改地址设置。'
-        [[ "$NODE_MODE" != self ]] || domain=''
-    else
-        domain="$ADDR_DOMAIN"
-        if [[ "$NODE_MODE" == self ]] && ! self_dns_check "$SNI" >/dev/null 2>&1; then
-            warn '警告：自有域名 DNS 检查未通过；切换 IP 不会修正 DNS，网站与证书监测仍需维护正确解析。'
-        fi
-        warn '使用 IP 后，VPS 公网 IP 变化时需要刷新 IP 并重新导入链接；REALITY SNI 保持不变。'
-    fi
-    commit_address_change "$action" "$domain" "$ip"
+    case "${1:-}" in
+        refresh) refresh_ip ;;
+        '') client_address_status; say "VPS 公网 IP 变化后运行 $(cmd_name) addr refresh 更新记录与链接。" ;;
+        *) fail "用法：$(cmd_name) addr [refresh]（连接地址模式不再支持切换）" ;;
+    esac
 )
 refresh_ip() (
     need_root; self_operation_lock; load_metadata
@@ -3883,6 +3289,7 @@ self_cf_token_rotate() (
     need_root
     [[ $- != *x* ]] || fail '凭据更换禁止使用 bash -x。'
     [[ $# == 0 ]] || fail '用法：cert token（隐藏输入，或用 VLESS_CF_CREDENTIALS 指定凭据源文件）'
+    # shellcheck disable=SC2034 # rollback_ok 由 EXIT trap 读写。
     local token current_token email backup expected_domain expected_self probe_logs='' log_file='' changed=0 committed=0 rc rollback_ok=1
     export -n token current_token
     # 只读预检后收集输入，不让停留在提示符上的会话占用自动续期锁。
@@ -4021,7 +3428,7 @@ website_usage() {
 }
 # 回落限流开启时不填参数的默认值（允许的最小值）。
 WEBSITE_LIMIT_RATE=8k WEBSITE_LIMIT_CONN=4 WEBSITE_LIMIT_REQ=1
-# 菜单 18：查看网站状态，切换网页模式与回落限流；修改都经过 website_setting 的检查与失败回滚。
+# 菜单 13：查看网站状态，切换网页模式与回落限流；修改都经过 website_setting 的检查与失败回滚。
 website_menu() {
     need_root
     load_metadata
@@ -4185,11 +3592,10 @@ install_self() (
     need_root
     trap finish_install EXIT
     [[ $- != *x* ]] || fail '包含 DNS 凭据的安装禁止使用 bash -x。'
-    [[ $# -le 7 ]] || fail '用法：install-self [域名] [cloudflare|http] [邮箱] [名称] [TFO:on|off] [加密:on|off] [模式]'
-    [[ $# -lt 7 || "${6:-off}" == on ]] || fail '指定加密模式时须同时开启 VLESS Encryption。'
+    [[ $# -le 4 ]] || fail '用法：install-self [域名] [cloudflare|http] [邮箱] [名称]'
     NODE_MODE=self
     self_nginx_version_gate
-    local domain="${1:-}" method="${2:-}" email="${3:-}" name="${4:-Reality-Self}" tfo="${5:-off}" enc="${6:-off}" mode="${7:-native}" answer args=()
+    local domain="${1:-}" method="${2:-}" email="${3:-}" name="${4:-Reality-Self}" answer
     if [[ -z "$domain" ]]; then
         [[ -t 0 ]] || fail '请指定自有域名。'
         self_prompt_domain || { say '已取消安装。'; return 0; }
@@ -4199,20 +3605,12 @@ install_self() (
         read -r -p 'LE 通知邮箱：' email || fail '已取消。'
         read -r -p '节点名称（回车 Reality-Self）：' answer || fail '已取消。'
         name="${answer:-Reality-Self}"
-        if confirm '是否开启 TCP Fast Open？默认关闭 [y/N]：'; then tfo=on; fi
-        if confirm '是否开启 VLESS Encryption？默认关闭 [y/N]：'; then
-            enc=on; show_vlessenc_modes
-            read -r -p '选择模式（回车 native）：' mode || fail '已取消。'
-            mode="${mode:-native}"
-        fi
         say "自有域名 $domain；公网 443 → 本机 8443；证书方式 $method。"
         confirm '同意 LE 服务条款并开始安装？[y/N]：' || return 0
     fi
     SELF_METHOD="$method"; SELF_EMAIL="$email"; SELF_CREDENTIALS="${VLESS_CF_CREDENTIALS:-}"
     domain="${domain,,}"
-    args=(443 "$domain" "$name" "$tfo" "$enc")
-    [[ "$enc" != on ]] || args+=("$mode")
-    install_node "${args[@]}"
+    install_node 443 "$domain" "$name"
 )
 
 self_cleanup_preflight() {
@@ -4329,25 +3727,6 @@ stop_client_residue() {
     done
     return 1
 }
-transport_probe_https() {
-    local socks_port="$1" url curl_status
-    local targets=(https://www.debian.org/ https://www.cloudflare.com/cdn-cgi/trace)
-    # curl 的连接超时还包含代理链路与目标站的 TLS 握手。允许该阶段用满单次预算。
-    # 两个代理请求各 8 秒，均失败再做各 2 秒的直连诊断。
-    for url in "${targets[@]}"; do
-        if curl --noproxy '' --proxy "socks5h://127.0.0.1:$socks_port" -fsS --connect-timeout 8 --max-time 8 \
-            "$url" -o /dev/null 2>/dev/null; then
-            return 0
-        else
-            curl_status=$?
-            warn "代理验证 $url 失败（curl 退出码 $curl_status）。" >&2
-        fi
-    done
-    for url in "${targets[@]}"; do
-        if curl --noproxy '*' -fsS --connect-timeout 2 --max-time 2 "$url" -o /dev/null 2>/dev/null; then return 1; fi
-    done
-    return 3
-}
 
 self_client_probe() (
     local domain="$1" address="$2" server_port="${3:-443}" kind="${4:-valid}" test_dir pid='' socks_port uuid sid="$SHORT_ID" pub="$PUBLIC_KEY" tries=5 seconds=20 ready=0
@@ -4373,7 +3752,7 @@ self_client_probe() (
     fi
     uuid="$(config_uuid)" || return 2
     case "$kind" in
-        valid|switch) ;;
+        valid) ;;
         bad-uuid)
             local wrong
             wrong="$("$XRAY_BIN" uuid)" || return 2
@@ -4409,12 +3788,6 @@ self_client_probe() (
         sleep 0.1
     done
     (( ready )) || return 2
-    if [[ "$kind" == switch ]]; then
-        local request_rc=0
-        transport_probe_https "$socks_port" || request_rc=$?
-        kill -0 "$pid" 2>/dev/null || return 2
-        return "$request_rc"
-    fi
     for (( attempt=1; attempt<=tries; attempt++ )); do
         if curl --noproxy '' --proxy "socks5h://127.0.0.1:$socks_port" -fsS --connect-timeout 3 --max-time "$seconds" \
             'https://www.debian.org/' -o /dev/null 2>/dev/null; then
@@ -4591,12 +3964,12 @@ change_self_domain() {
         say '完成后须在面板中把节点的 SNI 改为新域名，在此之前节点暂时无法连接。'
     fi
     if [[ -z "$domain" ]]; then
-        [[ -t 0 ]] || fail '请指定新自有域名；不支持 auto。'
+        [[ -t 0 ]] || fail '请指定新自有域名。'
         self_prompt_domain || { say '已取消修改。'; return 0; }
         domain="$SELF_INPUT_DOMAIN"
     fi
     domain="${domain,,}"
-    valid_host "$domain" || fail '新自有域名格式无效；自有域名模式不允许 auto。'
+    valid_host "$domain" || fail '新自有域名格式无效。'
     [[ "$domain" != "$SNI" ]] || { ok '域名未改变。'; return 0; }
     self_dns_precheck "$domain" || fail '新域名预检未通过；原节点保持不变。'
     if (( handoff )); then
@@ -5020,8 +4393,8 @@ print_help() {
     cat <<EOF
 VLESS + REALITY + Vision 节点管理脚本 v${SCRIPT_VERSION}
 用法：${cmd} [命令]
-  install [端口] [SNI] [名称] [TFO:on|off] [VLESS加密:on|off] [模式]  安装节点
-  install-self [域名] [cloudflare|http] [邮箱] [名称] [TFO] [加密] [模式]
+  install [端口] [SNI] [名称]   安装节点（伪装域名须手动指定）
+  install-self [域名] [cloudflare|http] [邮箱] [名称]
                                安装自有域名 REALITY（固定 443）
   check-self                   检查自有域名完整部署
   cert [status|renew-test|token] 证书状态、续期测试或安全更换 Cloudflare Token
@@ -5032,18 +4405,13 @@ VLESS + REALITY + Vision 节点管理脚本 v${SCRIPT_VERSION}
   security-check               检查自有域名认证、权限、DNS、TLS 和回落安全
   security-apply               更新自有域名 Nginx 安全配置，不更换网页
   show                         显示 vless:// 导入链接
-  addr [ip|domain [连接域名]|refresh]  切换客户端连接地址（不修改 REALITY SNI）；refresh 刷新公网 IPv4 并保持当前选择
+  addr [refresh]               查看客户端连接地址；refresh 在 VPS 公网 IP 变化后更新记录与链接
   status                       查看服务、配置、端口和伪装站点状态
-  transport [status|tcp|xhttp]  查看或切换 TCP + Vision / XHTTP 传输
-  transport recover             恢复中断的传输切换
+  transport [status|recover]   查看当前传输；recover 恢复旧版本中断的传输切换
   port [新端口]                修改端口
-  sni [新域名|auto]            修改或自动优选 REALITY 伪装域名（自有域名托管中：只换网站与证书）
-  sni-best                     查看当前测速延迟最低的域名，不修改节点
-  tfo [on|off]                 查看或切换 TCP Fast Open
-  vlessenc [on [native|xorpub|random]|off]  查看或切换 VLESS Encryption 模式
+  sni [新域名]                 修改 REALITY 伪装域名；自有域名模式更换域名（托管中只换网站与证书）
   uuid                         重新生成 UUID
   rotate-keys                  轮换 REALITY 密钥和 Short ID
-  rename [新名称]              修改节点名称
   start|stop|restart           管理服务
   log [-f|行数]                查看日志
   update [版本]                升级 Xray-core 到最新稳定版，或切换到指定稳定版（可回退）
@@ -5059,14 +4427,14 @@ EOF
 menu_status() {
     if transport_pending; then transport_pending_message; return 0; fi
     if [[ ! -f "$MARKER" ]]; then say " 当前状态：${RED}● 未安装${RESET}"; return 0; fi
-    if handoff_active; then say " 当前状态：${GREEN}● 已交给面板托管${RESET}（节点由面板运行，客户端使用面板的订阅；23 可收回）"; return 0; fi
+    if handoff_active; then say " 当前状态：${GREEN}● 已交给面板托管${RESET}（节点由面板运行，客户端使用面板的订阅；18 可收回）"; return 0; fi
     if [[ ! -f "$CONFIG" ]]; then
-        warn ' 当前状态：● 节点文件不完整；可选择 26 重试卸载'
+        warn ' 当前状态：● 节点文件不完整；可选择 21 重试卸载'
         return 0
     fi
     # 安装记录损坏时 load_metadata 会退出；先在子 shell 中校验，菜单仍可进入卸载等操作。
     if ! (load_metadata); then
-        warn ' 当前状态：● 安装记录无效（原因见上方）；可选择 26 卸载后重新安装'
+        warn ' 当前状态：● 安装记录无效（原因见上方）；可选择 21 卸载后重新安装'
         return 0
     fi
     local state color label
@@ -5101,32 +4469,24 @@ show_menu() {
     say '  8. 重新生成 UUID'
     say '  9. 轮换 REALITY 密钥'
     say ' 10. 修改端口'
-    say ' 11. 修改节点名称'
-    say ' 12. 服务器地址管理（IP / 域名 / 刷新 IP）'
-    say ' 13. 升级 Xray-core'
-    say '----------------------------------'
-    say '【高级功能】'
-    say ' 14. 修改伪装域名（支持自动优选）'
-    say ' 15. 查看当前测速延迟最低的域名'
-    say ' 16. 开关 TCP Fast Open'
-    say ' 17. 开关 VLESS Encryption / 修改模式'
+    say ' 11. 升级 Xray-core'
+    say ' 12. 修改伪装域名 / 更换自有域名'
     say '----------------------------------'
     say '【自有域名管理（仅自有域名模式）】'
-    say ' 18. 网站管理（状态 / 网页模式 / 回落限流）'
-    say ' 19. 查看 SSL 证书'
-    say ' 20. 测试证书自动续期'
-    say ' 21. 一键检查自有域名配置'
-    say ' 22. 自有域名安全检查'
-    say ' 23. 面板托管（交给面板 / 收回管理）'
-    say ' 24. 更新 Nginx 安全配置（原安全模板）'
+    say ' 13. 网站管理（状态 / 网页模式 / 回落限流）'
+    say ' 14. 查看 SSL 证书'
+    say ' 15. 测试证书自动续期'
+    say ' 16. 一键检查自有域名配置'
+    say ' 17. 自有域名安全检查'
+    say ' 18. 面板托管（交给面板 / 收回管理）'
+    say ' 19. 更新 Nginx 安全配置（原安全模板）'
     say '----------------------------------'
     say '【其他】'
-    say ' 25. 查看运行日志'
-    say ' 26. 卸载节点'
-    say ' 27. 更换自有域名随机网页（节点信息不变）'
-    say ' 28. 更换 Cloudflare API Token（验证证书续期）'
-    say ' 29. 切换节点传输（TCP + Vision / XHTTP）'
-    say ' 30. 更新管理脚本（节点不变）'
+    say ' 20. 查看运行日志'
+    say ' 21. 卸载节点'
+    say ' 22. 更换自有域名随机网页（节点信息不变）'
+    say ' 23. 更换 Cloudflare API Token（验证证书续期）'
+    say ' 24. 更新管理脚本（节点不变）'
     say ' 00. 退出'
     say '=================================='
     menu_status
@@ -5139,12 +4499,11 @@ menu_action() {
         5) start_node ;; 6) stop_node ;; 7) restart_node ;;
         8) warn '操作后旧链接立即失效。'; uuid_node ;;
         9) warn '操作后旧链接立即失效。'; rotate_keys_node ;;
-        10) port_node ;; 11) rename_node ;; 12) address_node ;; 13) update_menu ;;
-        14) sni_node ;; 15) show_fastest_sni ;; 16) tfo_node ;; 17) vlessenc_node ;;
-        18) website_menu ;; 19) cert_command status ;; 20) cert_command renew-test ;;
-        21) check_self ;; 22) security_check ;; 23) panel_menu ;; 24) security_apply ;;
-        25) log_node ;; 26) uninstall_node ;; 27) website_random ;; 28) cert_command token ;;
-        29) transport_command ;; 30) manager_update ;; *) return 2 ;;
+        10) port_node ;; 11) update_menu ;; 12) sni_node ;;
+        13) website_menu ;; 14) cert_command status ;; 15) cert_command renew-test ;;
+        16) check_self ;; 17) security_check ;; 18) panel_menu ;; 19) security_apply ;;
+        20) log_node ;; 21) uninstall_node ;; 22) website_random ;; 23) cert_command token ;;
+        24) manager_update ;; *) return 2 ;;
     esac
 }
 interactive_menu() {
@@ -5154,17 +4513,17 @@ interactive_menu() {
     local choice rc manager_before
     while true; do
         show_menu
-        read -r -p '请输入数字 [1-30，00 退出]：' choice || { say; return 0; }
-        case "$choice" in 00|q|Q) return 0 ;; [1-9]|[12][0-9]|30) ;; *) warn '请输入菜单中的数字。'; sleep 1; continue ;; esac
+        read -r -p '请输入数字 [1-24，00 退出]：' choice || { say; return 0; }
+        case "$choice" in 00|q|Q) return 0 ;; [1-9]|1[0-9]|2[0-4]) ;; *) warn '请输入菜单中的数字。'; sleep 1; continue ;; esac
         say
         manager_before="$(stat -c %i -- "$MANAGER" 2>/dev/null || true)"
         set +e
         ( set -e; menu_action "$choice" )
         rc=$?
         set -e
-        [[ "$choice" == 26 && ! -f "$MANAGER" ]] && return 0
+        [[ "$choice" == 21 && ! -f "$MANAGER" ]] && return 0
         # 本菜单进程仍运行旧代码；管理脚本被替换后退出，提示重新进入新版菜单。
-        if [[ "$choice" == 30 && "$manager_before" != "$(stat -c %i -- "$MANAGER" 2>/dev/null || true)" ]]; then
+        if [[ "$choice" == 24 && "$manager_before" != "$(stat -c %i -- "$MANAGER" 2>/dev/null || true)" ]]; then
             say; ok "请重新运行 $(cmd_name) 进入新版菜单。"
             return 0
         fi
@@ -5199,22 +4558,15 @@ main() {
         addr) shift; address_node "$@" ;;
         status) status_node ;;
         transport) shift; transport_command "$@" ;;
-        __transport-apply) shift; transport_apply "$@" ;;
         __transport-recover) transport_recover ;;
         port) shift; port_node "$@" ;;
         __port-apply) shift; change_port "$@" ;;
         sni) shift; sni_node "$@" ;;
         __sni-apply) shift; change_sni "$@" ;;
-        sni-best) show_fastest_sni ;;
-        tfo) shift; tfo_node "$@" ;;
-        __tfo-apply) shift; tfo_apply "$@" ;;
-        vlessenc) shift; vlessenc_node "$@" ;;
-        __vlessenc-apply) shift; vlessenc_apply "$@" ;;
         uuid) uuid_node ;;
         __uuid-apply) change_uuid ;;
         rotate-keys) rotate_keys_node ;;
         __keys-apply) rotate_keys ;;
-        rename) shift; rename_node "$@" ;;
         start) start_node ;;
         stop) stop_node ;;
         restart) restart_node ;;

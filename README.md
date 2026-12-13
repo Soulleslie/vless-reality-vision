@@ -11,15 +11,10 @@
 - 支持 `amd64` 和 `arm64` 的 Debian/Ubuntu
 - 安装前检测现有 Xray 文件和服务，不覆盖已有配置
 - 自动生成 UUID、X25519 密钥和 Short ID
-- 自动比较候选伪装域名的 TLS 1.3 握手耗时，选择可用且较快的 SNI
-- 可单独查看当前 VPS 实测延迟最低的候选域名，不修改节点
 - 输出标准 `vless://` 客户端导入链接
 - 中文菜单管理启动、停止、重启、日志和状态
-- 修改端口、SNI、UUID、REALITY 密钥和节点名称
-- 两种模式均可切换客户端连接地址为 IP / 自己的域名，保留 SNI 和认证参数，无需重启服务
-- 可选开启 TCP Fast Open，并在菜单或命令行切换
-- 可选开启 VLESS Encryption；生成成对参数并更新客户端导入链接
-- 已有节点可在 TCP + Vision 和 XHTTP 之间切换，两种传输均使用 VLESS + REALITY
+- 修改端口、SNI、UUID 和 REALITY 密钥；VPS 公网 IP 变化后刷新链接
+- 与面板重复的节点参数功能已移除（伪装域名测速优选、传输切换、VLESS Encryption、TFO、改名、连接地址切换），见「v3.0 移除的功能」
 - 自有域名模式：Nginx 本机 HTTPS 网站、Let’s Encrypt 证书与隔离自动续期
 - 安全更换 Cloudflare API Token：隐藏输入、全新 DNS-01 验证、原续期测试和失败回滚
 - 自有域名新安装随机生成六种布局之一的静态网页，配色、文案和图形组合后保存，后续访问保持稳定
@@ -34,13 +29,12 @@
 1. 使用带公网 IPv4 的 Debian 或 Ubuntu VPS，以 root 身份执行。
 2. 在云服务商安全组中放行准备使用的 TCP 端口。若使用系统防火墙，也需放行该端口。
 3. 选择端口时直接回车使用 TCP 443；若已占用，脚本会提示重新输入其他端口（例如 8443）。
-4. 安装时伪装域名直接回车，会立即测速并显示实测延迟最低的域名，然后再提示输入节点名称；也可以手动输入一个支持 TLS 1.3 的域名。自动优选从脚本内的 68 个候选域名并发初筛，跳过证书或 TLS 1.3 验证失败的站点，再复测全部通过初筛的域名，选两次握手平均耗时最低的站点。这个耗时是 **VPS 到伪装站点** 的耗时，不是客户端到 VPS 的延迟。若候选全部不可用，请手动指定域名。
-5. 选择是否开启 TCP Fast Open 和 VLESS Encryption；两者直接回车都默认关闭。开启 VLESS Encryption 后可选择 `native`、`xorpub`、`random`，直接回车默认 `native`。安装后可分别通过菜单第 16、17 项切换。
+4. 准备一个支持 TLS 1.3、证书有效、可从 VPS 访问的第三方网站作为伪装域名（例如 `www.example.com`），安装时手动填写；脚本会实际检查 TLS 1.3 与证书，未通过时停止。新节点使用 TCP + REALITY + Vision，VLESS Encryption 与 TCP Fast Open 均为关闭。
 
 ## 两种安装模式
 
-- **普通 REALITY**：菜单 1 或原命令 `install`，第三方 SNI、任意空闲 TCP 端口、自动优选行为保持兼容，不安装 Nginx/Certbot。
-- **自有域名 REALITY（偷自己）**：菜单 2 或 `install-self`。默认 Address、SNI、证书域名相同；可在安装后将客户端 Address 切换为 VPS 公网 IP，SNI 和证书域名仍匹配。Xray 在 `0.0.0.0:443` 接入，REALITY target 固定为 `127.0.0.1:8443`，普通 HTTPS 请求回落到本机静态 Nginx 网站。此模式不允许修改节点端口，也不允许 `sni auto` 切到第三方域名。
+- **普通 REALITY**：菜单 1 或原命令 `install`，第三方 SNI（手动指定）、任意空闲 TCP 端口，不安装 Nginx/Certbot。
+- **自有域名 REALITY（偷自己）**：菜单 2 或 `install-self`。Address、SNI、证书域名相同。Xray 在 `0.0.0.0:443` 接入，REALITY target 固定为 `127.0.0.1:8443`，普通 HTTPS 请求回落到本机静态 Nginx 网站。此模式不允许修改节点端口，也不允许把 SNI 改为第三方域名。
 
 自有域名的所有功能都内嵌在 `install.sh`；不需要下载额外管理模块。建议使用 Debian 12/13、Ubuntu 24.04 或更新的受支持版本，Nginx 至少 1.19.4（未知 SNI 拒绝功能），curl 必须包含 HTTP2。Ubuntu 20.04/22.04 与 Debian 11 软件源的 Nginx 为 1.18，选择自有域名模式时会在询问域名前直接提示并停止（不做任何修改），不自动添加第三方软件源；这些系统仍可安装普通 REALITY（菜单 1）。
 
@@ -70,7 +64,7 @@ vless-reality
 
 GitHub 更新不会自动修改 VPS 上已运行的节点。原来通过本项目旧命令安装的普通节点可继续使用，无需卸载或重新导入链接。
 
-管理脚本为 v2.7.0 或更新版本时，直接运行（或选择菜单 **30**）：
+管理脚本为 v2.7.0 或更新版本时，直接运行（或选择菜单 **24**）：
 
 ```bash
 vless-reality self-update
@@ -97,11 +91,11 @@ v2.6.0 及更早版本没有 `self-update`，以 root 身份用下面的命令�
 
 如需升级 Xray 核心，另行执行 `vless-reality update`；升级在 systemd 后台任务中验证、替换和重启，SSH 断开后仍会完成或恢复旧版本，建议仍使用直连 SSH。新版 Xray 有兼容问题时，可用 `vless-reality update v26.1.18` 这样的命令切换到指定的正式稳定版（可回退，[版本列表](https://github.com/XTLS/Xray-core/releases)）；替换前会先用目标版本校验当前配置，不兼容（例如该版本不支持 XHTTP 或 VLESS Encryption）时不会替换。菜单 **13** 回车仍升级到最新稳定版，也可输入版本号。已有 v2.0 自有域名节点更新脚本后，继续执行下方的 `security-apply` 和 `security-check`。
 
-要给已有自有域名节点换随机网页，更新管理脚本后选择菜单 **27**，或执行 `vless-reality website-random`。这是明确的单独操作，更新脚本本身不会换网页，不需要卸载、重新安装或重新导入节点。
+要给已有自有域名节点换随机网页，更新管理脚本后选择菜单 **22**，或执行 `vless-reality website-random`。这是明确的单独操作，更新脚本本身不会换网页，不需要卸载、重新安装或重新导入节点。
 
 普通模式不会在更新脚本时自动变成自有域名模式。只有决定切换时，先准备 DNS、保存需要的节点信息，再卸载原节点并选择菜单 2 重新部署；新安装会生成新的认证参数，需要重新导入链接。已有节点会阻止直接覆盖安装。
 
-交互菜单编号连续为 **1–30**，`00` 退出。**26** 卸载，**27** 更换随机网页，**28** 更换 Cloudflare API Token，**29** 切换节点传输，**30** 更新管理脚本。第 **23** 项为面板托管（交给面板 / 收回管理），第 **24** 项为「更新 Nginx 安全配置（原安全模板）」，第 18 项为网站管理（状态 / 网页模式 / 回落限流）。命令行只接受命名命令（如 `install-self`、`show`、`transport`、`uninstall`），不再接受旧版本的数字参数。
+交互菜单编号连续为 **1–24**，`00` 退出（v3.0 移除部分功能后重新编号）：**11** 升级 Xray-core，**12** 修改伪装域名 / 更换自有域名，**13** 网站管理（状态 / 网页模式 / 回落限流），**18** 面板托管（交给面板 / 收回管理），**19** 更新 Nginx 安全配置，**21** 卸载，**22** 更换随机网页，**23** 更换 Cloudflare API Token，**24** 更新管理脚本。命令行只接受命名命令（如 `install-self`、`show`、`uninstall`），不再接受旧版本的数字参数。
 
 各版本的变更见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -111,10 +105,9 @@ v2.6.0 及更早版本没有 `self-update`，以 root 身份用下面的命令�
 
 - 同一执行链 5 分钟内复用已成功的 `apt-get update`；过期或失败时重新刷新，不跳过软件包安装。
 - 两个公共 DNS 解析器并发检查，每次重新查询，不缓存 DNS/IP 结果。
-- SNI 优选最多 16 个并发，完成一个补充一个（Bash 5.1 以前按批等待）；68 个候选和两次握手平均耗时的排序规则不变。
 - 自有域名网页只在安装或手动更换时用本地 Python 标准库生成一次（约 50 ms、4–5 KB），之后由 Nginx 直接返回静态文件；不调用在线服务，不新增依赖。
 
-固定延迟替身对照中 DNS 和 SNI 调度耗时约降低 49% 和 63%，不代表整次安装速度；详见 [性能与兼容性报告](docs/PERFORMANCE_REPORT.md)。
+固定延迟替身对照中 DNS 调度耗时约降低 49%，不代表整次安装速度；详见 [性能与兼容性报告](docs/PERFORMANCE_REPORT.md)（其中的 SNI 优选部分对应 v3.0 以前的版本）。
 
 ## 非交互安装
 
@@ -124,23 +117,7 @@ v2.6.0 及更早版本没有 `self-update`，以 root 身份用下面的命令�
 /root/vless-reality-setup.sh install 443 www.amazon.com Reality-SG
 ```
 
-需要自动优选 SNI 时，将第二个参数改为 `auto`：
-
-```bash
-/root/vless-reality-setup.sh install 443 auto Reality-SG
-```
-
-末尾可加 `on`，用于在安装时开启 TFO；省略时默认关闭：
-
-```bash
-/root/vless-reality-setup.sh install 443 auto Reality-SG on
-```
-
-第五个参数可指定 VLESS Encryption，省略时默认关闭；第六个参数指定模式，省略时默认 `native`。以下示例关闭 TFO、开启 `xorpub` 模式的 VLESS Encryption：
-
-```bash
-/root/vless-reality-setup.sh install 443 auto Reality-SG off on xorpub
-```
+伪装域名必须手动指定，不再支持 `auto` 测速优选；也不再接受旧版本的 TFO / VLESS Encryption 参数。
 
 ## 自有域名首次安装
 
@@ -169,7 +146,7 @@ VLESS_CF_CREDENTIALS=/root/cloudflare.ini /root/vless-reality-setup.sh install-s
 
 #### 后期更换 Cloudflare Token
 
-只适用于已用 **Cloudflare DNS-01** 安装的自有域名节点。先在 Cloudflare 创建对应 Zone 的新 Token，保留原 Token；按「已有节点如何更新」更新管理脚本，然后选择菜单 **28**，或执行：
+只适用于已用 **Cloudflare DNS-01** 安装的自有域名节点。先在 Cloudflare 创建对应 Zone 的新 Token，保留原 Token；按「已有节点如何更新」更新管理脚本，然后选择菜单 **23**，或执行：
 
 ```bash
 vless-reality cert token
@@ -199,7 +176,7 @@ VLESS_CF_CREDENTIALS=/root/new-cloudflare.ini vless-reality cert token
 
 需自行放行公网 **TCP 80 和 443**。80 被占用会中止，以免破坏现有 Web 服务。Nginx 长期保留专用的 `/.well-known/acme-challenge/` 入口，以便后续续期；其余 HTTP 路径返回 404，不生成 HTTPS 跳转。申请前会回访公网 IP 对应的挑战路径，之后由 ACME CA 进行真正的外部 HTTP-01 验证。其他 DNS 提供商的 DNS-01 需要对应插件，本脚本不会假设 Cloudflare Token 能管理其他提供商。
 
-非交互安装视为接受 Let’s Encrypt 服务条款。参数在名称之后依次是 `TFO:on|off`、`VLESS加密:on|off`、`native|xorpub|random`；加密关闭时省略最后一个模式参数。
+非交互安装视为接受 Let’s Encrypt 服务条款。参数依次为域名、`cloudflare|http`、通知邮箱、节点名称。
 
 ### 端口、网站和现有 Nginx
 
@@ -281,7 +258,7 @@ vless-reality sni new.example.com  # 同步修改 DNS 检查、证书、Nginx、
 vless-reality addr refresh         # 刷新公网 IP 缓存，保持当前 IP/域名选择
 ```
 
-菜单 14 修改自有域名时同样先检查 DNS、再次输入完整域名确认。显式 `sni 新域名` 保持无人值守，在前台预检失败时保留原节点，不启动修改任务；后台实际应用前仍会复核 DNS。域名修改由独立 systemd 任务执行，失败恢复旧站点、配置、证书引用、安装记录、链接和续期测试记录。旧证书保留在专用目录便于回滚，卸载时一起清理。失败日志为 `journalctl -u vless-reality-self-change`。更换域名后重新导入链接。
+菜单 12 修改自有域名时同样先检查 DNS、再次输入完整域名确认。显式 `sni 新域名` 保持无人值守，在前台预检失败时保留原节点，不启动修改任务；后台实际应用前仍会复核 DNS。域名修改由独立 systemd 任务执行，失败恢复旧站点、配置、证书引用、安装记录、链接和续期测试记录。旧证书保留在专用目录便于回滚，卸载时一起清理。失败日志为 `journalctl -u vless-reality-self-change`。更换域名后重新导入链接。
 
 `check-self` 区分通过、失败、警告和未验证。它实际检测 DNS、本地 TLS/证书/X25519/H2、HTTP/2 200、错误 SNI 拒绝、SNI/Host 一致性、本机 443 和公网地址 443 的 HTTPS 回落、正确 target/Vision、续期任务和实际 Xray 客户端代理 HTTPS 请求（测试目的站为 Debian 官网）。公网 IP 回访和节点客户端请求的检测源均为 VPS 本机，**不等于外部网络验证**。
 
@@ -352,13 +329,13 @@ Nginx 保留请求体、超时、持久连接次数等温和约束。`xver=0` �
 - 本脚本创建的用户是否还在：面板接管后会替换节点用户（不在面板登记的用户会被定时清理），此时提示本脚本的链接已失效，`show` 也不再输出该链接；
 - 面板等管理程序正在运行、但尚未 `handoff` 时，`status` 和 `show` 会提前说明：面板接入后会替换用户，客户端应改用面板的订阅并运行 `handoff`。
 
-**面板程序运行时不修改节点**：尚未 `handoff`、但面板程序正在运行时，面板会同时改写节点配置，本脚本的修改可能失败或被覆盖。因此更换域名/伪装域名、端口、UUID、密钥、TFO、VLESS Encryption、传输、升级 Xray 和 `restore-config` 都会在开始前拒绝（输入和预检之前），提示二选一：交给面板管理时运行 `handoff`，之后在面板中修改；继续由本脚本管理时先停止面板程序（如 `systemctl stop mmw-agent`）。查看状态、改名和连接地址不受影响。
+**面板程序运行时不修改节点**：尚未 `handoff`、但面板程序正在运行时，面板会同时改写节点配置，本脚本的修改可能失败或被覆盖。因此更换域名/伪装域名、端口、UUID、密钥、升级 Xray 和 `restore-config` 都会在开始前拒绝（输入和预检之前），提示二选一：交给面板管理时运行 `handoff`，之后在面板中修改；继续由本脚本管理时先停止面板程序（如 `systemctl stop mmw-agent`）。查看状态不受影响。
 
 **先接入面板、再安装本脚本**：面板会在 `/usr/local/etc/xray` 写入自己的配置，安装会停止并列出其中的节点（协议与端口）、正在运行或已安装的面板程序，以及处理步骤：在面板中删除这台服务器上的节点、停止面板程序、把目录备份移走（不要直接删除）、重新安装，之后再按需 `handoff`。脚本不会自动删除这个目录。
 
 ### 交给面板托管：handoff 与 takeback
 
-面板（如妙妙屋 mmw-agent）切换为内联 Xray 后，会占用节点端口、接管用户和 UUID。这时运行一次（或菜单 **23**）：
+面板（如妙妙屋 mmw-agent）切换为内联 Xray 后，会占用节点端口、接管用户和 UUID。这时运行一次（或菜单 **18**）：
 
 ```bash
 vless-reality handoff
@@ -367,8 +344,8 @@ vless-reality handoff
 它要求面板程序正在运行，先保存当前可用配置，再停止本脚本的 Xray 并取消开机自启，避免重启后两边争抢端口。如果面板接入时已经替换了用户、追加了内容，会沿用之前保存的本脚本配置，不用面板的配置覆盖它；两者都没有时会提示之后收回须用 `takeback --rebuild`。托管期间：
 
 - `status` 和菜单只显示与托管有关的内容：本脚本的 Xray 是否保持停用、端口是否由面板运行、网站与证书是否正常；不再把面板对配置的改动当作异常；
-- 启动/重启 Xray、修改端口、普通模式的伪装域名、UUID、密钥、TFO、Encryption、传输、升级、改名、改地址、`restore-config`、`check-self` 和 `security-check` 都会拒绝执行并说明原因；`stop`、网站、证书、`security-apply`、日志和卸载照常；`addr refresh` 与 `security-check --accept-dns` 也允许执行（见下方「托管中 VPS 更换 IP」）；
-- 自有域名模式可以更换域名（菜单 **14** 或 `sni 新域名`），只更换本脚本的网站与证书，见下方「托管中更换自有域名」；
+- 启动/重启 Xray、修改端口、普通模式的伪装域名、UUID、密钥、升级、`restore-config`、`check-self` 和 `security-check` 都会拒绝执行并说明原因；`stop`、网站、证书、`security-apply`、日志和卸载照常；`addr refresh` 与 `security-check --accept-dns` 也允许执行（见下方「托管中 VPS 更换 IP」）；
+- 自有域名模式可以更换域名（菜单 **12** 或 `sni 新域名`），只更换本脚本的网站与证书，见下方「托管中更换自有域名」；
 - `show` 不再输出本脚本保存的链接（已失效），客户端请使用面板的订阅；
 - 自有域名模式下面板节点通常仍以本脚本的网站（`127.0.0.1:8443`）为伪装目标、使用本脚本续期的证书，因此不要卸载本脚本；卸载时也会提示这一点。
 
@@ -388,7 +365,7 @@ vless-reality takeback
 vless-reality takeback --rebuild
 ```
 
-它保留端口、SNI、自有域名网站和证书，生成新的 UUID、REALITY 密钥和 Short ID，写入 TCP + REALITY + Vision 配置后启动；TFO 沿用本脚本的内核设置，VLESS Encryption 为关闭（可再用 `vlessenc on` 开启）。旧链接全部失效，客户端需重新导入。失败时恢复配置和安装记录并保持托管。重建成功后会保存可用配置，之后再次托管、误删面板节点时可直接 `takeback`。
+它保留端口、SNI、自有域名网站和证书，生成新的 UUID、REALITY 密钥和 Short ID，写入 TCP + REALITY + Vision 配置后启动；TFO 沿用本脚本原有的内核设置，VLESS Encryption 为关闭。旧链接全部失效，客户端需重新导入。失败时恢复配置和安装记录并保持托管。重建成功后会保存可用配置，之后再次托管、误删面板节点时可直接 `takeback`。
 
 **误删了面板里的节点**：先在面板中删除这台服务器，或停止面板程序（确认端口已释放），运行 `takeback`（没有可用配置时加 `--rebuild`）恢复本脚本的节点；若仍要交给面板，再在面板中探测导入并切换为内联 Xray，最后重新运行 `handoff`。
 
@@ -396,7 +373,7 @@ vless-reality takeback --rebuild
 
 #### 托管中更换自有域名
 
-节点交给面板后，Xray 配置属于面板，但伪装用的网站和证书仍由本脚本管理。更换自有域名时，先把新子域名的 A 记录指向这台 VPS（无 AAAA、不开 CDN），再选择菜单 **14**，或运行：
+节点交给面板后，Xray 配置属于面板，但伪装用的网站和证书仍由本脚本管理。更换自有域名时，先把新子域名的 A 记录指向这台 VPS（无 AAAA、不开 CDN），再选择菜单 **12**，或运行：
 
 ```bash
 vless-reality sni 新域名
@@ -468,28 +445,13 @@ SNI/Host 过滤只限制本机回落站点的行为，不能判断别人使用�
 vless-reality show                 显示 vless:// 导入链接
 vless-reality status               检查服务、配置、端口和伪装站点
 vless-reality transport status     查看当前节点传输
-vless-reality transport xhttp      切换到 XHTTP + REALITY
-vless-reality transport tcp        切回 TCP + REALITY + Vision
-vless-reality transport recover    恢复中断前的配置和节点链接
+vless-reality transport recover    恢复旧版本中断的传输切换
 vless-reality port 8443            修改监听端口
-vless-reality sni www.apple.com    修改 REALITY 伪装域名
-vless-reality sni auto             重新测量并优选伪装域名
-vless-reality sni-best             显示当前测速延迟最低的域名，不修改节点
-vless-reality tfo                  显示状态，交互式切换 TFO
-vless-reality tfo on               开启 TFO
-vless-reality tfo off              关闭 TFO
-vless-reality vlessenc             查看状态，交互式切换 VLESS Encryption
-vless-reality vlessenc on          开启 VLESS Encryption
-vless-reality vlessenc on xorpub   切换至 xorpub 模式（random 同理）
-vless-reality vlessenc off         关闭 VLESS Encryption
+vless-reality sni www.apple.com    修改 REALITY 伪装域名（自有域名模式：更换域名）
 vless-reality uuid                 重新生成 UUID
 vless-reality rotate-keys          轮换 REALITY 密钥和 Short ID
-vless-reality rename Reality-US    修改节点名称
-vless-reality addr                 查看服务器地址，终端内可选择 IP / 域名 / 刷新 IP
-vless-reality addr ip              连接地址改用本机当前公网 IPv4
-vless-reality addr domain          改用当前自有域名，或普通模式已保存的连接域名
-vless-reality addr domain node.example.com  普通模式指定自己的连接域名
-vless-reality addr refresh         刷新公网 IPv4 缓存和链接，保持 IP/域名选择
+vless-reality addr                 查看客户端连接地址
+vless-reality addr refresh         VPS 公网 IP 变化后更新记录与链接，保持原 IP/域名方式
 vless-reality update               升级 Xray-core 到最新稳定版
 vless-reality update v26.1.18      切换到指定稳定版（可回退）
 vless-reality self-update          更新管理脚本（不重启 Xray、不改节点）
@@ -501,73 +463,25 @@ vless-reality uninstall            卸载并清理
 vless-reality cleanup-packages     清理旧版本卸载后遗留的、本脚本安装的软件包
 ```
 
-安装前也可以运行 `/root/vless-reality-setup.sh sni-best` 查看测速结果；该命令只显示候选域名，不会安装或修改节点。
+## v3.0 移除的功能
 
-## TCP + Vision 与 XHTTP 双向切换
+节点多由面板管理后，下面这些与面板重复的功能已从菜单和命令中移除：
 
-已有普通或自有域名节点更新管理脚本后，可选择菜单 **29「切换节点传输」**，也可直接运行 `vless-reality transport xhttp` 或 `vless-reality transport tcp`。新安装默认使用 TCP + Vision，同一节点端口一次使用一种传输。
-
-首次切到 XHTTP 时脚本生成随机 Path，之后复用，使用 `mode=auto` 并移除 Vision flow。**已经在用 v2.5.0 XHTTP 的节点只需更新管理脚本。** 当前连接和链接可以继续用。下次切到 TCP 时会保存 Xray 正在使用的 Path，之后切回 XHTTP 时复用。已经在旧版切回 TCP 且旧 Path 已被移除的节点，会在新版首次开启 XHTTP 时生成并记住新 Path。
-
-切回 TCP 时恢复 `xtls-rprx-vision`。节点 Address、端口、SNI、UUID、公钥、Short ID、VLESS Encryption 和 TFO 设置都沿用原值，自有域名模式继续使用现有 Nginx 网站和证书。XHTTP 客户端要匹配导入链接的 Path，并支持当前 VLESS Encryption 设置。[Xray XHTTP 文档](https://xtls.github.io/en/config/transports/xhttp.html)
-
-切换在 systemd 后台执行。对于正在运行的节点，脚本先验证候选配置，重启 Xray 后检查实际代理和自有域名 HTTPS 回落。代理测试有主备两个站点，包含失败时的直连诊断在内，HTTPS 请求预算最多约 20 秒。配置检查、服务启动和回滚耗时另计。失败时恢复旧配置和链接。原来停止的节点会保留停止状态，连接需要启动后验证。
-
-切换会中断现有连接，使用 VPS 直连 SSH 或控制台操作。客户端可以分别保存两种配置，切换成功后选择对应节点。若地址、认证或加密等参数随后有变化，用 `vless-reality show` 获取当前链接。重连后用 `vless-reality transport status` 查看传输，或用 `journalctl -u vless-reality-transport -n 30 --no-pager` 排查失败。自有域名切换后可用 `check-self` 重做网络检测。
-
-断电或任务被强制终止时，管理菜单会提示有未完成的切换。待后台任务结束后，通过菜单 29 输入 `recover`，或运行 `vless-reality transport recover`，可以恢复切换前的配置和链接。如果中断后手工修改了配置或安装记录，恢复会停止并保留备份供检查。私有恢复记录和 Path 随原卸载流程清理。
-
-## 服务器连接地址：IP / 域名切换
-
-运行 `vless-reality`，选择 **12「服务器地址管理」**：
-
-```text
-1. 连接地址改用公网 IP
-2. 连接地址改用域名
-3. 刷新公网 IP（保持当前地址模式）
-00. 返回
-```
-
-两种安装模式都支持。它只改变客户端链接中的 Address，保留端口、REALITY SNI/target、UUID、公钥、Short ID、Vision、TFO 和 VLESS Encryption；不重启 Xray 或 Nginx，也不重新申请证书。切换后重新导入新链接，已导入的客户端不会自动更新。
-
-| 当前安装模式 | 改用 IP | 改用域名 |
+| 移除的功能 | 原命令 / 菜单 | 现在 |
 | --- | --- | --- |
-| 普通 REALITY（第三方 SNI） | 使用当前 VPS 公网 IPv4，SNI 继续用第三方网站 | 填**自己控制且 A 直连 VPS** 的连接域名，不是第三方伪装域名；原第三方 SNI/target 保持不变 |
-| 自有域名 REALITY | 使用当前 VPS 公网 IPv4，SNI/网站/证书仍用自己的域名 | 沿用当前自有域名 SNI；真正更换网站域名仍使用菜单 14 或 `sni 新域名` 同步更新 |
+| 伪装域名测速优选 | `sni auto`、`sni-best`、安装时回车自动优选 | 安装和 `sni` 时手动填写，仍检查 TLS 1.3 与证书 |
+| 传输切换（TCP + Vision / XHTTP） | `transport tcp`、`transport xhttp`、原菜单 29 | 新节点使用 TCP + Vision |
+| VLESS Encryption 开关 | `vlessenc`、安装参数、原菜单 17 | 新节点关闭 |
+| TCP Fast Open 开关 | `tfo`、安装参数、原菜单 16 | 新节点关闭 |
+| 修改节点名称 | `rename`、原菜单 11 | 名称在安装时确定 |
+| 连接地址 IP / 域名切换 | `addr ip`、`addr domain`、原菜单 12 | 沿用安装时（或旧版本选定）的方式；保留 `addr refresh` |
 
-普通模式的连接域名也须满足：两个公共解析器一致、唯一 A 指向本机公网 IPv4、无 CNAME、无 AAAA、无 CDN/Cloudflare 橙云。不满足时拒绝切换并保留旧地址。旧普通节点缺少 `dig` 时仅补装 `dnsutils`，不会安装 Nginx/Certbot，也不会改变安装模式；解析记录由用户自行管理。
+**已有节点不受影响**：旧版本开启过 XHTTP、VLESS Encryption、TFO，或切换过连接地址的节点，继续按原设置运行；`show` 生成的链接、`status` 显示、UUID 与密钥轮换、端口与伪装域名修改、托管与收回都照常。需要改这些设置时，在面板中修改（节点交给面板托管时），或卸载后用默认设置重新安装。
 
-自有域名模式切换为 IP 后，仍需维护原域名解析、网站和证书自动续期。DNS 检查失败时可以改用 IP，但会明确警告；切回域名必须重新通过 DNS 检查。第三方模式改用 IP 时保留已保存的连接域名，之后可直接用 `addr domain` 切回。
-
-`addr refresh`（或菜单 12 的第 3 项）重新查询当前公网 IPv4，更新本地缓存及链接；它不会让服务商分配新 IP，也不会修改 DNS。当前选 IP 时更新链接中的 IP；当前选域名时先检查 DNS，继续保留域名。公网 IP 未变化时不会改变地址选择。
-
-旧六/七/八行安装记录自动兼容，默认仍是普通模式用 IP、自有域名模式用域名；新记录增加地址模式和连接域名字段。选择会随管理操作保留。地址写入前备份安装记录和私有链接，两者保存失败时恢复；回滚也失败则保留备份并报错。成功操作清理备份，异常残留由卸载按归属清理，不新增常驻服务或端口。
-
-地址切换不会清除 NAT 公网回访“待外部验证”提示，也不能替代外部 HTTPS 和真实节点测试。
-
-## TCP Fast Open
-
-TFO 默认关闭。开启时，脚本设置 Xray 入站的 `sockopt.tcpFastOpen`，并开启内核参数 `net.ipv4.tcp_fastopen` 的服务端位。内核设置写入 `/etc/sysctl.d/99-vless-reality-tfo.conf`，重启后仍生效。关闭或卸载时，只清理带有本脚本标记的设置文件，并尽可能恢复修改前的内核值；若内核值后来被其他程序改动，脚本会保留当前值并提示。
-
-TFO 只影响新建 TCP 连接。服务端开启 TFO 时，新生成的 `vless://` 链接会附带 `tfo=1`，关闭时不附带。该参数是部分客户端识别的扩展参数，不在通用 VLESS 分享链接字段中；导入后请检查客户端是否真的开启 TFO，不识别的客户端需手动开启。部分网络对 TFO 的兼容性较差，因此默认关闭。
-
-切换 TFO 会重启 Xray。如果 SSH 连接经过这个 VLESS 节点，重启可能切断当前 SSH 会话；建议通过 VPS 的直连 SSH 操作。切换由 systemd 后台任务完成，断线后任务仍会继续。重连后运行 `vless-reality status` 核对结果；失败详情可用 `journalctl -u vless-reality-tfo -n 30 --no-pager` 查看。
-
-## VLESS Encryption
-
-默认关闭，客户端 `encryption=none` 与服务端 `decryption=none` 对应；REALITY 仍会加密客户端到 VPS 的传输。开启时脚本调用 Xray 官方 `xray vlessenc`，选用较短的 X25519 认证参数对（混合密钥交换仍包含 ML-KEM），将服务端 `decryption` 写入 Xray 配置，并把配套的客户端 `encryption` 记录在节点安装记录和新 `vless://` 链接中。REALITY、Vision 和 TFO 设置不变。
-
-三种模式只改变 VLESS Encryption 握手数据的外观，必须在客户端和服务端保持一致：
-
-| 模式 | 区别 |
-| --- | --- |
-| `native`（默认） | 使用原始格式；适合当前外层已有 REALITY 的节点。 |
-| `xorpub` | 在原始格式上隐藏公钥部分。 |
-| `random` | 隐藏记录头，流量外观看起来更像随机数据。 |
-
-安装后运行菜单第 17 项可输入新模式，也可执行 `vless-reality vlessenc on random` 等命令切换。仅运行 `vless-reality vlessenc on` 时，已开启的节点保持原模式，未开启的节点使用 `native`。
-
-开启或关闭后旧客户端链接会失效，运行 `vless-reality show` 获取新链接并重新导入；客户端必须支持 VLESS Encryption。建议使用 VPS 直连 SSH 或服务商控制台操作；切换会重启 Xray，若 SSH 经过此节点，可能断线。后台任务会继续执行并验证或回滚。重连后用 `vless-reality status` 查看结果，失败日志见 `journalctl -u vless-reality-enc -n 30 --no-pager`。卸载节点时会清理这些参数和链接。
+- **传输**：旧版本中断的传输切换仍可用 `vless-reality transport recover` 恢复。XHTTP 节点的客户端改为 `network: xhttp`，Flow 留空，Path 使用导入链接的值，Mode 为 `auto`。
+- **TFO**：旧版本写入的 `/etc/sysctl.d/99-vless-reality-tfo.conf` 在卸载时照常清理，并尽可能恢复修改前的内核值；链接中继续附带 `tfo=1`。
+- **VLESS Encryption**：服务端与客户端参数照常识别（含面板写入的填充段写法），链接中继续附带 `encryption=`。
+- **连接地址**：VPS 公网 IP 变化后运行 `vless-reality addr refresh`，更新记录与链接并保持原 IP / 域名方式；连接域名需先在 DNS 指向新 IP。
 
 卸载会先停止并禁用本脚本创建的 Xray 服务，然后恢复本脚本设置的 TFO 内核参数，删除 Xray 程序、配置、安装记录、节点链接、管理脚本、快捷命令、配置备份和可识别的中断临时文件，核验服务与专用账号是否仍存在，最后卸载本脚本安装的软件包。任一步失败会报错，并尽可能保留安装记录，便于修正问题后重试。
 

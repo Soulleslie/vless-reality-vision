@@ -86,6 +86,16 @@ systemctl() {
         *) return 1 ;;
     esac
 }
+XRAY_TEST_PAIR_BIN="$XRAY_BIN"
+# VLESS Encryption 开关已从脚本移除；测试用真实 Xray 生成配对参数，验证已有加密节点仍能握手、管理。
+test_vlessenc_pair() {
+    local mode="$1" output server client
+    output="$("$XRAY_TEST_PAIR_BIN" vlessenc)" || return 1
+    server="$(awk -F '"' '/"decryption":/ {print $4; exit}' <<< "$output")"
+    client="$(awk -F '"' '/"encryption":/ {print $4; exit}' <<< "$output")"
+    [[ "$server" == mlkem768x25519plus.native.* && "$client" == mlkem768x25519plus.native.* ]] || return 1
+    printf '%s\n%s\n' "${server/.native./.$mode.}" "${client/.native./.$mode.}"
+}
 mkdir -p "$TEST_DIR/origin"; chmod 755 "$TEST_DIR" "$TEST_DIR/origin"
 printf 'proxy transport reached\n' > "$TEST_DIR/origin/index.html"
 python3 -m http.server 18080 --bind 0.0.0.0 --directory "$TEST_DIR/origin" > "$TEST_DIR/origin.log" 2>&1 & http_pid=$!
@@ -117,26 +127,23 @@ curl() {
     fi
     command curl "${args[@]}"
 }
-switch_address() (
-    public_ipv4() { printf '%s' "$container_ip"; }
+# 地址模式切换已移除：模拟旧版本留下的模式，并用 addr refresh 刷新公网 IP。
+legacy_address() {
+    ADDR_MODE="$1"; ADDR_DOMAIN="${2:-}"; write_marker; show_node >/dev/null
+}
+refresh_address() (
+    public_ipv4() { printf '%s' "$1"; }
     self_dns_check() { return 0; }
-    address_node "$@" > "$TEST_DIR/address.log"
+    address_node refresh > "$TEST_DIR/address.log"
 )
-switch_transport() {
-    local result=0
-    transport_apply "$1" > "$TEST_DIR/transport.log" 2>&1 || result=$?
-    # transport_apply 模拟后台任务，子进程重启的 Xray 仍须由测试主进程清理。
-    server_pid="$(< "$TEST_DIR/server.pid")"
-    if (( result )); then
-        cat "$TEST_DIR/transport.log"
-        if [[ -f "$TEST_DIR/transport-curl.log" ]]; then cat "$TEST_DIR/transport-curl.log"; fi
-        tail -25 "$TEST_DIR/server.log"
-        return "$result"
-    fi
+# 传输切换已移除：模拟旧版本切换后的 XHTTP 配置，验证真实连接与链接。
+to_xhttp_config() {
+    jq --arg path "$1" '.inbounds[0] |= (.streamSettings.network="xhttp" | .streamSettings.xhttpSettings={path:$path,mode:"auto"} | del(.settings.clients[].flow))' \
+        "$CONFIG" > "$2" && chown root:xray "$2" && chmod 640 "$2"
 }
 for mode in off native xorpub random; do
     CLIENT_ENCRYPTION=none; VLESS_DECRYPTION=none
-    if [[ "$mode" != off ]]; then mapfile -t pair < <(generate_vless_encryption_pair "$mode"); VLESS_DECRYPTION="${pair[0]}"; CLIENT_ENCRYPTION="${pair[1]}"; fi
+    if [[ "$mode" != off ]]; then mapfile -t pair < <(test_vlessenc_pair "$mode"); VLESS_DECRYPTION="${pair[0]}"; CLIENT_ENCRYPTION="${pair[1]}"; fi
     write_config "$uuid" "${keys[0]}"
     # 测试源为私网地址；仅在隔离容器的配置中显式放行该地址和端口。
     jq --arg ip "$container_ip/32" '(.outbounds[] | select(.protocol=="freedom") | .settings.finalRules)=[{action:"allow",network:"tcp",ip:[$ip],port:"18080,18443"}]' "$CONFIG" > "$TEST_DIR/scoped.json"
@@ -163,26 +170,30 @@ for mode in off native xorpub random; do
     # IP/域名两种 Address 均进行真实 REALITY/Vision 请求；地址操作不能触碰配置、网站、证书或运行进程。
     address_before="$(sha256sum "$CONFIG" "$SELF_SITE" "$SELF_WEB/index.html" "$SELF_DIR/state.json" "$SELF_DIR/acme/live/$SNI/"*.pem)"
     address_pid="$server_pid"
-    switch_address ip; load_metadata
+    legacy_address ip; load_metadata
     [[ "$(< "$LINK_FILE")" == *"@$container_ip:443?"* && "$(< "$LINK_FILE")" == *"&sni=$SNI&"* ]]
     security_link_check; self_client_probe "$SNI" "$(client_address)"
-    switch_address domain; load_metadata
+    # 记录的 IP 过期后刷新：链接改用当前 IP，节点与网站免重启。
+    SERVER_IP=198.51.100.1; write_marker; show_node >/dev/null
+    refresh_address "$container_ip"; load_metadata
+    [[ "$SERVER_IP" == "$container_ip" && "$(< "$LINK_FILE")" == *"@$container_ip:443?"* ]]
+    self_client_probe "$SNI" "$(client_address)"
+    legacy_address domain; load_metadata
     [[ "$(< "$LINK_FILE")" == *"@$SNI:443?"* ]]
     security_link_check; self_client_probe "$SNI" "$(client_address)"
     if [[ "$mode" == off ]]; then
-        # 普通模式复用同一真实 TLS 目标作隔离替身；连接域名和第三方 SNI 独立保存。
-        NODE_MODE=external; ADDR_MODE=auto; ADDR_DOMAIN=''; write_marker
-        switch_address domain connect.example.test; load_metadata
+        # 普通模式复用同一真实 TLS 目标作隔离替身；旧版本保存的连接域名和第三方 SNI 独立保存。
+        NODE_MODE=external; legacy_address domain connect.example.test; load_metadata
         [[ "$(< "$LINK_FILE")" == *'@connect.example.test:443?'* && "$SNI" == node.example.test ]]
         self_client_probe "$SNI" "$(client_address)"
-        switch_address ip; load_metadata
+        legacy_address ip; load_metadata
         [[ "$(client_address)" == "$container_ip" ]]
         self_client_probe "$SNI" "$(client_address)"
         NODE_MODE=self; ADDR_MODE=domain; ADDR_DOMAIN=''; write_marker; show_node >/dev/null
     fi
     [[ "$(sha256sum "$CONFIG" "$SELF_SITE" "$SELF_WEB/index.html" "$SELF_DIR/state.json" "$SELF_DIR/acme/live/$SNI/"*.pem)" == "$address_before" ]]
     [[ "$server_pid" == "$address_pid" ]]; kill -0 "$address_pid"
-    printf '真实 IP/域名 Address 切换、SNI/证书/配置保留及免重启 / %s 通过\n' "$mode"
+    printf '真实旧版 IP/域名 Address 沿用与 addr refresh、SNI/证书/配置保留及免重启 / %s 通过\n' "$mode"
     page_invariants="$(sha256sum "$CONFIG" "$MARKER" "$LINK_FILE" "$SELF_SITE" "$SELF_DIR/state.json" "$SELF_DIR/acme/live/$SNI/"*.pem)"
     nginx_pid="$(< /run/nginx.pid)"
     page_started="$(date +%s%3N)"
@@ -262,51 +273,47 @@ for mode in off native xorpub random; do
         printf '真实 Nginx：网页 404 模式、回落限流 503、恢复与 Xray 不重启通过\n'
     fi
     transport_invariants="$(sha256sum "$SELF_SITE" "$SELF_WEB/index.html" "$SELF_DIR/acme/live/$SNI/"*.pem)"
-    original_marker="$(head -10 "$MARKER")"
-    tcp_config="$(jq -S . "$CONFIG" | sha256sum)"; tcp_link="$(sha256sum "$LINK_FILE")"
-    switch_transport xhttp
-    [[ "$(config_transport)" == xhttp && "$(config_uuid)" == "$uuid" && ! -e "$SELF_DIR/network-check.json" ]]
-    path="$(config_xhttp_path)"
+    cp -a "$CONFIG" "$TEST_DIR/tcp-config.json"; cp -a "$MARKER" "$TEST_DIR/tcp-marker"; cp -a "$LINK_FILE" "$TEST_DIR/tcp-link"
+    path=/0123456789abcdef01234567
+    to_xhttp_config "$path" "$TEST_DIR/xhttp.json"; cat "$TEST_DIR/xhttp.json" > "$CONFIG"
+    XHTTP_PATH="$path"; write_marker; config_ok; show_node >/dev/null
+    systemctl restart xray
+    [[ "$(config_transport)" == xhttp && "$(config_uuid)" == "$uuid" ]]
     [[ "$(< "$LINK_FILE")" == *"&type=xhttp&path=%2F${path#/}&mode=auto"* && "$(< "$LINK_FILE")" != *'&flow='* ]]
     security_link_check
     self_http_check "$SNI" "$container_ip" 443
     self_client_probe "$SNI" "$container_ip"
+    [[ "$(transport_command status)" == *"XHTTP + REALITY"*"$path"* ]]
     if [[ "$mode" == off ]]; then
         before="$(wc -l < "$TEST_DIR/origin.log")"
         result=0; self_client_probe "$SNI" "$container_ip" 443 bad-uuid || result=$?
         [[ "$result" == 1 && "$(wc -l < "$TEST_DIR/origin.log")" == "$before" ]]
         self_authority_check "$SNI" 443 "$container_ip"
-        # v2.5.0 已运行的 XHTTP 没有第 11 行，切回时接管实际正在用的 Path。
-        sed -i '11,$d' "$MARKER"
-    fi
-    xhttp_link="$(sha256sum "$LINK_FILE")"
-    switch_transport tcp
-    [[ "$(jq -S . "$CONFIG" | sha256sum)" == "$tcp_config" && "$(sha256sum "$LINK_FILE")" == "$tcp_link" ]]
-    [[ "$(head -10 "$MARKER")" == "$original_marker" && "$(sed -n '11p' "$MARKER")" == "$path" ]]
-    [[ "$(sha256sum "$SELF_SITE" "$SELF_WEB/index.html" "$SELF_DIR/acme/live/$SNI/"*.pem)" == "$transport_invariants" ]]
-    if [[ "$mode" == off ]]; then
-        switch_transport xhttp
-        [[ "$(config_xhttp_path)" == "$path" && "$(sha256sum "$LINK_FILE")" == "$xhttp_link" ]]
-        # 实际运行 TCP 配置但在事务收尾前强制结束后台任务，然后恢复原 XHTTP 节点。
-        rc=0
-        (
-            sync() {
-                if [[ "$*" == "-- $CONFIG $MARKER" ]]; then kill -KILL "$BASHPID"; fi
-                command sync "$@"
-            }
-            transport_apply tcp
-        ) > "$TEST_DIR/interrupted.log" 2>&1 || rc=$?
-        server_pid="$(< "$TEST_DIR/server.pid")"
-        [[ "$rc" == 137 && "$(config_transport)" == tcp ]] || { cat "$TEST_DIR/interrupted.log"; exit 1; }
-        transport_pending
+        # 旧版本的传输切换在运行 TCP 配置后被强制中断：用恢复记录恢复原 XHTTP 节点。
+        xhttp_link="$(sha256sum "$LINK_FILE")"
+        pending_src="$TEST_DIR/pending-src"; mkdir -m 700 "$pending_src"
+        cp -a "$CONFIG" "$pending_src/config.json"; cp -a "$MARKER" "$pending_src/.vless-reality-owned"; cp -a "$LINK_FILE" "$pending_src/link.txt"
+        cp -a "$TEST_DIR/tcp-config.json" "$pending_src/transport.json"; cp -a "$MARKER" "$pending_src/marker.next"
+        transport_record "$pending_src" 1 "$pending_src/marker.next"
+        cat "$pending_src/transport.json" > "$CONFIG"
+        mv -T "$pending_src" "$CONFIG_DIR/.transport-pending"
+        systemctl restart xray
+        [[ "$(config_transport)" == tcp ]] && transport_pending
         transport_recover > "$TEST_DIR/recovered.log" 2>&1 || { cat "$TEST_DIR/recovered.log"; exit 1; }
+        # transport_recover 在子 shell 中重启 Xray，测试主进程需更新其 PID 以便后续清理。
         server_pid="$(< "$TEST_DIR/server.pid")"
+        if transport_pending; then echo '恢复后不应还有挂起记录'; exit 1; fi
         [[ "$(config_xhttp_path)" == "$path" && "$(sha256sum "$LINK_FILE")" == "$xhttp_link" ]]
         self_client_probe "$SNI" "$container_ip"
         self_http_check "$SNI" "$container_ip" 443
-        printf '真实 Xray 在后台任务被强制结束后恢复 XHTTP、原链接和 HTTPS 回落通过\n'
+        printf '真实 Xray 用旧版本恢复记录恢复 XHTTP 节点、原链接和 HTTPS 回落通过\n'
     fi
-    printf '真实 TCP + Vision / XHTTP 双向切换、导入链接与 HTTPS 回落 / %s 通过\n' "$mode"
+    # 回到 TCP + Vision 继续后续用例。
+    cat "$TEST_DIR/tcp-config.json" > "$CONFIG"; cp -a "$TEST_DIR/tcp-marker" "$MARKER"; cp -a "$TEST_DIR/tcp-link" "$LINK_FILE"
+    XHTTP_PATH=''; load_metadata; systemctl restart xray
+    self_client_probe "$SNI" "$container_ip"
+    [[ "$(sha256sum "$SELF_SITE" "$SELF_WEB/index.html" "$SELF_DIR/acme/live/$SNI/"*.pem)" == "$transport_invariants" ]]
+    printf '真实 TCP + Vision / 旧版 XHTTP 节点连接、导入链接与 HTTPS 回落 / %s 通过\n' "$mode"
     stop_server
     [[ "$(sha256sum "$SELF_WEB/index.html")" == "$page_digest" ]]
     printf '真实 HTTPS/Host/SNI、认证拒绝、权限及回落限速/Vision/%s 通过\n' "$mode"

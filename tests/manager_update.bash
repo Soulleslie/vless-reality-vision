@@ -95,6 +95,6 @@ no_temp_left
 command -v script >/dev/null 2>&1 || { printf '缺少 script 命令\n' >&2; exit 1; }
 export TEST_DIR_CHILD="$TEST_DIR"; cp "$ROOT/install.sh" "$TEST_DIR/manager"
 printf -v child_command 'bash %q --child-menu' "$ROOT/tests/manager_update.bash"
-output="$(printf '30\n' | script -q -e -c "$child_command" /dev/null)"
+output="$(printf '24\n' | script -q -e -c "$child_command" /dev/null)"
 [[ "$output" == *'TEST: replaced'* && "$output" == *'请重新运行'*'进入新版菜单'* && "$output" != *'按回车返回主菜单'* ]]
 printf '管理脚本更新：原子替换、降级/损坏/伪造/下载失败保护、暂存清理与菜单重新进入通过\n'

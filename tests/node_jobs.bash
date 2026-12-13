@@ -69,13 +69,11 @@ sni_node www.example.org >/dev/null 2>&1
 load_metadata
 [[ "$SNI" == www.example.org && "$(jq -r '.inbounds[0].streamSettings.realitySettings.target' "$CONFIG")" == www.example.org:443 ]]
 no_backup_left
-# 自动优选在前台完成；结果与当前相同则不启动任务。
-select_fastest_sni() { SNI=www.example.org; }
+# 自动优选已移除：auto 只按普通域名处理（须通过 TLS 校验），不再测速。
 : > "$JOB_LOG"
-[[ "$(sni_node auto 2>&1)" == *'已是本次测试的最优选项'* && ! -s "$JOB_LOG" ]]
-select_fastest_sni() { SNI=www.example.com; }
-sni_node auto >/dev/null 2>&1
-[[ "$(< "$JOB_LOG")" == 'vless-reality-sni __sni-apply www.example.com' ]]
+if (sni_node auto >/dev/null 2>&1); then exit 1; fi
+[[ ! -s "$JOB_LOG" ]]
+if declare -F select_fastest_sni >/dev/null; then exit 1; fi
 
 # UUID 与 REALITY 密钥。
 fixture
@@ -134,6 +132,10 @@ rc=0; (port_node 8443 >/dev/null 2>&1) || rc=$?
 JOB_MODE=noop
 run_node_job vless-reality-transport test __transport-recover >/dev/null 2>&1
 [[ "$(< "$JOB_LOG")" == 'vless-reality-transport __transport-recover' ]]
+# 命令入口：transport recover 仍提交恢复任务。
+: > "$JOB_LOG"
+transport_command recover >/dev/null 2>&1
+[[ "$(< "$JOB_LOG")" == 'vless-reality-transport __transport-recover' ]]
 rmdir "$CONFIG_DIR/.transport-pending"
 
 # 修改写入失败：恢复原配置并删除备份（此前 UUID 修改会遗留含旧配置的备份目录）。
@@ -157,5 +159,5 @@ no_backup_left
 fixture
 sed -i '2s/.*/bad host!/' "$MARKER"
 output="$(menu_status 2>&1)"
-[[ "$output" == *'安装记录无效'*'26'* ]]
+[[ "$output" == *'安装记录无效'*'21'* ]]
 printf '后台任务提交、结果核对、未完成传输保护、写入失败清理和损坏记录菜单测试通过\n'

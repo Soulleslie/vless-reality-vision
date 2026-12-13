@@ -24,12 +24,12 @@ export VLESS_INPUT_TEST_LOG="$TEST_DIR/calls"
 printf -v child_command 'bash %q --interactive-install' "$ROOT/tests/self_input.bash"
 output="$(printf '%s\n' 'https://node.example.test' 'node.example.test:443' 'bad name' ' node.example.test' \
     missing.example.test node.example.test typo.example.test NODE.EXAMPLE.TEST node.example.test \
-    http admin@example.test '' n n y | script -q -e -c "$child_command" /dev/null)"
+    http admin@example.test '' y | script -q -e -c "$child_command" /dev/null)"
 [[ "$output" == *'域名格式不正确'* && "$output" == *'域名预检未通过'* && "$output" == *'两次域名不一致'* ]]
 [[ "$output" == *'准备使用的完整域名：node.example.test'* && "$output" == *'请再次输入完整域名确认'* ]]
 before_method="${output%%证书验证*}"
 [[ "$before_method" == *'两次域名不一致'* ]]
-[[ "$(< "$VLESS_INPUT_TEST_LOG")" == $'base-tools\ndns-tools\ndns:missing.example.test\ndns:node.example.test\ndns:node.example.test\ndeploy:443 node.example.test Reality-Self off off' ]]
+[[ "$(< "$VLESS_INPUT_TEST_LOG")" == $'base-tools\ndns-tools\ndns:missing.example.test\ndns:node.example.test\ndns:node.example.test\ndeploy:443 node.example.test Reality-Self' ]]
 
 # 取消不检查 DNS、不安装依赖，也不进入证书/Token 页面。
 : > "$VLESS_INPUT_TEST_LOG"
@@ -52,9 +52,9 @@ self_nginx_version_gate() { :; } # 版本拦截在文件末尾单独测试。
 # 显式命令参数继续支持无人值守，不额外读取 stdin；仍规范化域名大小写。
 output="$(
     install_node() { printf 'cli:%s' "$*"; }
-    install_self NODE.EXAMPLE.TEST http admin@example.test Test off off </dev/null
+    install_self NODE.EXAMPLE.TEST http admin@example.test Test </dev/null
 )"
-[[ "$output" == 'cli:443 node.example.test Test off off' ]]
+[[ "$output" == 'cli:443 node.example.test Test' ]]
 
 # 实际 install-self / install_node 入口：DNS 失败必须在凭据读取、依赖部署、管理文件及事务前返回。
 CONFIG_DIR="$TEST_DIR/config"; CONFIG="$CONFIG_DIR/config.json"; MARKER="$CONFIG_DIR/.vless-reality-owned"
@@ -67,7 +67,7 @@ self_dns_query() { printf ';; status: NXDOMAIN, id: 1\n'; }
 save_manager() { touch "$MANAGER"; }
 self_prepare() { touch "$TEST_DIR/deploy-started"; }
 systemctl() { return 1; }
-if (VLESS_CF_CREDENTIALS="$TEST_DIR/nonexistent-token" install_self wrong.example.test cloudflare admin@example.test Test off off </dev/null > "$TEST_DIR/precheck.log" 2>&1); then exit 1; fi
+if (VLESS_CF_CREDENTIALS="$TEST_DIR/nonexistent-token" install_self wrong.example.test cloudflare admin@example.test Test </dev/null > "$TEST_DIR/precheck.log" 2>&1); then exit 1; fi
 [[ "$(< "$TEST_DIR/precheck.log")" == *'NXDOMAIN'* && "$(< "$TEST_DIR/precheck.log")" == *'未开始部署'* ]]
 [[ ! -e "$SELF_DIR" && ! -e "$MANAGER" && ! -e "$CONFIG_DIR" && ! -e "$TEST_DIR/deploy-started" ]]
 [[ "$(< "$TEST_DIR/precheck.log")" != *'正在撤销'* && "$(< "$TEST_DIR/precheck.log")" != *'Token'* ]]

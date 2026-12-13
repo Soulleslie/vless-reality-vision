@@ -24,57 +24,13 @@ chown() { :; }
 systemctl() { return 1; }
 config_ok() { :; }
 show_node() { :; }
-generate_vless_encryption_pair() {
-    local mode="${1:-native}"
-    valid_vlessenc_mode "$mode" || return 1
-    printf '%s\n%s\n' "mlkem768x25519plus.$mode.600s.ABCdef0123_-" \
-        "mlkem768x25519plus.$mode.0rtt.XYZabc4567_-"
-}
+# VLESS Encryption 开关已移除：只保留对已有节点参数的识别（status 显示与安装记录校验）。
 write_marker
 [[ "$(sed -n '7p' "$MARKER")" == none ]]
-vlessenc_apply on >/dev/null
-[[ "$(jq -r '.inbounds[0].settings.decryption' "$CONFIG")" == mlkem768x25519plus.native.600s.* ]]
-[[ "$(sed -n '7p' "$MARKER")" == mlkem768x25519plus.native.0rtt.* ]]
-vlessenc_apply on xorpub >/dev/null
-[[ "$(jq -r '.inbounds[0].settings.decryption' "$CONFIG")" == mlkem768x25519plus.xorpub.600s.* ]]
-[[ "$(sed -n '7p' "$MARKER")" == mlkem768x25519plus.xorpub.0rtt.* ]]
-vlessenc_apply on random >/dev/null
-[[ "$(jq -r '.inbounds[0].settings.decryption' "$CONFIG")" == mlkem768x25519plus.random.600s.* ]]
-[[ "$(sed -n '7p' "$MARKER")" == mlkem768x25519plus.random.0rtt.* ]]
-vlessenc_apply on >/dev/null
-[[ "$(jq -r '.inbounds[0].settings.decryption' "$CONFIG")" == mlkem768x25519plus.random.600s.* ]]
-if (vlessenc_apply on invalid >/dev/null 2>&1); then
-    printf '无效模式不应被接受\n' >&2
-    exit 1
-fi
-vlessenc_apply on xorpub >/dev/null
-config_ok() { return 1; }
-if (vlessenc_apply on random >/dev/null 2>&1); then
-    printf '模式切换失败时应回滚\n' >&2
-    exit 1
-fi
-[[ "$(jq -r '.inbounds[0].settings.decryption' "$CONFIG")" == mlkem768x25519plus.xorpub.600s.* ]]
-[[ "$(sed -n '7p' "$MARKER")" == mlkem768x25519plus.xorpub.0rtt.* ]]
-config_ok() { :; }
-vlessenc_apply off >/dev/null
-[[ "$(jq -r '.inbounds[0].settings.decryption' "$CONFIG")" == none ]]
-[[ "$(sed -n '7p' "$MARKER")" == none ]]
-config_ok() { return 1; }
-if (vlessenc_apply on >/dev/null 2>&1); then
-    printf '配置失败时切换应回滚\n' >&2
-    exit 1
-fi
-[[ "$(jq -r '.inbounds[0].settings.decryption' "$CONFIG")" == none ]]
-[[ "$(sed -n '7p' "$MARKER")" == none ]]
-config_ok() { :; }
-show_node() { return 1; }
-if (vlessenc_apply on >/dev/null 2>&1); then
-    printf '链接保存失败时切换应回滚\n' >&2
-    exit 1
-fi
-[[ "$(jq -r '.inbounds[0].settings.decryption' "$CONFIG")" == none ]]
-[[ "$(sed -n '7p' "$MARKER")" == none ]]
-
+for removed in vlessenc_node vlessenc_apply generate_vless_encryption_pair show_vlessenc_modes valid_vlessenc_mode; do
+    if declare -F "$removed" >/dev/null; then echo "应已移除：$removed"; exit 1; fi
+done
+[[ "$(vlessenc_pair_mode mlkem768x25519plus.random.600s.KEY mlkem768x25519plus.random.0rtt.KEY)" == random ]]
 # 带填充段与票据时间范围的合法写法（面板会写入）：识别为对应模式，不误报不一致；模式不同或格式错误仍拒绝。
 padded_server='mlkem768x25519plus.native.600s.100-111-1111.75-0-111.50-0-3333.SERVERkey_-1'
 [[ "$(vlessenc_pair_mode "$padded_server" 'mlkem768x25519plus.native.0rtt.CLIENTkey_-1')" == native ]]
@@ -89,4 +45,4 @@ done
 CLIENT_ENCRYPTION='mlkem768x25519plus.native.0rtt.100-111-1111.CLIENTkey_-1'; NODE_MODE=external; ADDR_MODE=auto; ADDR_DOMAIN=''
 write_marker; load_metadata
 [[ "$CLIENT_ENCRYPTION" == 'mlkem768x25519plus.native.0rtt.100-111-1111.CLIENTkey_-1' ]]
-printf 'VLESS Encryption 切换及回滚通过\n'
+printf '已有节点的 VLESS Encryption 参数识别通过\n'

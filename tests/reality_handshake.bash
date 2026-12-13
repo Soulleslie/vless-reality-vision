@@ -33,12 +33,21 @@ private="$(awk -F': *' '/^PrivateKey:/ {print $2; exit}' <<< "$key_output")"
 public="$(awk -F': *' '/^Password \(PublicKey\):/ {print $2; exit}' <<< "$key_output")"
 short_id='0123456789abcdef'
 [[ -n "$private" && -n "$public" ]]
+# VLESS Encryption 开关已从脚本移除；测试用真实 Xray 生成配对参数，验证已有加密节点仍能握手、管理。
+test_vlessenc_pair() {
+    local mode="$1" output server client
+    output="$("$XRAY_TEST_PAIR_BIN" vlessenc)" || return 1
+    server="$(awk -F '"' '/"decryption":/ {print $4; exit}' <<< "$output")"
+    client="$(awk -F '"' '/"encryption":/ {print $4; exit}' <<< "$output")"
+    [[ "$server" == mlkem768x25519plus.native.* && "$client" == mlkem768x25519plus.native.* ]] || return 1
+    printf '%s\n%s\n' "${server/.native./.$mode.}" "${client/.native./.$mode.}"
+}
 decryption=none
 encryption=none
 if [[ "$ENC_MODE" == on || "$ENC_MODE" == native || "$ENC_MODE" == xorpub || "$ENC_MODE" == random ]]; then
     mode="$ENC_MODE"
     [[ "$mode" != on ]] || mode=native
-    mapfile -t pair < <(generate_vless_encryption_pair "$mode")
+    XRAY_TEST_PAIR_BIN="$XRAY_TEST_BIN"; mapfile -t pair < <(test_vlessenc_pair "$mode")
     [[ ${#pair[@]} -eq 2 ]]
     decryption="${pair[0]}"
     encryption="${pair[1]}"
