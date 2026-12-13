@@ -74,4 +74,19 @@ if (vlessenc_apply on >/dev/null 2>&1); then
 fi
 [[ "$(jq -r '.inbounds[0].settings.decryption' "$CONFIG")" == none ]]
 [[ "$(sed -n '7p' "$MARKER")" == none ]]
+
+# 带填充段与票据时间范围的合法写法（面板会写入）：识别为对应模式，不误报不一致；模式不同或格式错误仍拒绝。
+padded_server='mlkem768x25519plus.native.600s.100-111-1111.75-0-111.50-0-3333.SERVERkey_-1'
+[[ "$(vlessenc_pair_mode "$padded_server" 'mlkem768x25519plus.native.0rtt.CLIENTkey_-1')" == native ]]
+[[ "$(vlessenc_pair_mode 'mlkem768x25519plus.xorpub.300-600s.KEY' 'mlkem768x25519plus.xorpub.1rtt.100-111-1111.KEY')" == xorpub ]]
+for pair in "$padded_server mlkem768x25519plus.random.0rtt.KEY" 'mlkem768x25519plus.native.600s mlkem768x25519plus.native.0rtt.KEY' \
+    'mlkem768x25519plus.native.600x.KEY mlkem768x25519plus.native.0rtt.KEY' 'mlkem768x25519plus.native.600s.KEY mlkem768x25519plus.native.2rtt.KEY' \
+    'mlkem768x25519plus.native.600s.KEY none'; do
+    # shellcheck disable=SC2086
+    if vlessenc_pair_mode $pair >/dev/null; then echo "应拒绝：$pair"; exit 1; fi
+done
+# 安装记录接受带填充段的客户端参数。
+CLIENT_ENCRYPTION='mlkem768x25519plus.native.0rtt.100-111-1111.CLIENTkey_-1'; NODE_MODE=external; ADDR_MODE=auto; ADDR_DOMAIN=''
+write_marker; load_metadata
+[[ "$CLIENT_ENCRYPTION" == 'mlkem768x25519plus.native.0rtt.100-111-1111.CLIENTkey_-1' ]]
 printf 'VLESS Encryption 切换及回滚通过\n'

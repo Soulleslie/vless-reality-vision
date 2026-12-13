@@ -6,7 +6,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION='2.9.2'
+SCRIPT_VERSION='2.9.3'
 SCRIPT_PATH="${BASH_SOURCE[0]}"
 XRAY_API='https://api.github.com/repos/XTLS/Xray-core/releases'
 XRAY_BIN='/usr/local/bin/xray'
@@ -740,11 +740,13 @@ generate_reality_keys() {
 valid_vlessenc_mode() {
     case "$1" in native|xorpub|random) return 0 ;; *) return 1 ;; esac
 }
+# 服务端：模式.票据时间（如 600s、300-600s）[.填充段（如 100-111-1111）…].密钥段…；
+# 客户端：模式.0rtt 或 1rtt[.填充段…].密钥段…。面板等工具会写入填充段，Xray 同样接受。
 vlessenc_pair_mode() {
     local mode
     for mode in native xorpub random; do
-        if [[ "$1" =~ ^mlkem768x25519plus[.]${mode}[.]600s[.][A-Za-z0-9_-]+$ \
-            && "$2" =~ ^mlkem768x25519plus[.]${mode}[.]0rtt[.][A-Za-z0-9_-]+$ ]]; then
+        if [[ "$1" =~ ^mlkem768x25519plus[.]${mode}[.][0-9]+(-[0-9]+)?s([.][A-Za-z0-9_-]+)+$ \
+            && "$2" =~ ^mlkem768x25519plus[.]${mode}[.][01]rtt([.][A-Za-z0-9_-]+)+$ ]]; then
             printf '%s\n' "$mode"
             return 0
         fi
@@ -812,7 +814,7 @@ load_metadata() {
     [[ "$NODE_MODE" != external || "$ADDR_MODE" != domain || -n "$ADDR_DOMAIN" ]] || fail '普通模式缺少自有连接域名。'
     [[ -n "$NODE_NAME" && -n "$SERVER_IP" && -n "$PUBLIC_KEY" && -n "$SHORT_ID" ]] \
         || fail '安装记录不完整。'
-    [[ "$CLIENT_ENCRYPTION" == none || "$CLIENT_ENCRYPTION" =~ ^mlkem768x25519plus[.](native|xorpub|random)[.]0rtt[.][A-Za-z0-9_-]+$ ]] \
+    [[ "$CLIENT_ENCRYPTION" == none || "$CLIENT_ENCRYPTION" =~ ^mlkem768x25519plus[.](native|xorpub|random)[.][01]rtt([.][A-Za-z0-9_-]+)+$ ]] \
         || fail '安装记录中的 VLESS Encryption 参数无效。'
 }
 
