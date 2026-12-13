@@ -30,6 +30,7 @@ systemctl() {
         *) return 1 ;;
     esac
 }
+public_ipv4() { printf '%s' "${TEST_PUBLIC_IP:-203.0.113.1}"; }
 ss() {
     if [[ "$*" == *-ltn* ]] && flag agent-port; then printf '%s\n' 'LISTEN 0 8192 *:443 *:* users:(("mmw-agent",pid=266031,fd=6))'; fi
     # 面板外置模式：本脚本 xray.service 的主进程（systemctl show 返回 4242）运行面板的配置。
@@ -89,7 +90,7 @@ rm -f "$STATE/xray-enabled"
 # 4. 托管中：启动、重启、修改节点、链接与恢复配置一律拒绝，配置与链接不变；show 不输出旧链接。
 before="$(sha256sum "$CONFIG" "$MARKER" "$LINK_FILE")"
 for command in start_node restart_node 'port_node 8443' uuid_node rotate_keys_node 'tfo_node on' 'rename_node 新名称' \
-    'address_node ip' refresh_ip 'restore_config_node --yes' check_self 'update_node' 'transport_command xhttp' 'sni_node www.example.org'; do
+    'address_node ip' 'address_node domain' 'restore_config_node --yes' check_self 'update_node' 'transport_command xhttp' 'sni_node www.example.org'; do
     # shellcheck disable=SC2086
     output="$( (${command}) 2>&1)" && { echo "托管中应拒绝：$command"; exit 1; }
     [[ "$output" == *'节点已交给面板托管'* ]] || { echo "$command：$output"; exit 1; }
@@ -222,4 +223,24 @@ output="$(takeback_node --yes 2>&1)"
 [[ "$output" == *'已收回由本脚本管理'* && "$output" == *'vless://00000000-0000-4000-8000-000000000000@'* ]] || { printf '%s\n' "$output"; exit 1; }
 flag stopped-xray && ! handoff_active && flag xray-active && flag xray-enabled && ! config_has_foreign "$CONFIG" || exit 1
 [[ -z "$(find "$CONFIG_DIR" -name '.change-backup.*')" ]]
-printf '面板托管：拒绝条件、停用与记录、托管状态显示、冲突操作拦截、收回的拒绝/回滚/成功、无可用配置时重建，托管前提醒与本脚本用户缺失检测、可用配置保留与面板外置模式收回测试通过\n'
+
+# 10. 托管中 VPS 换 IP：addr refresh 只更新安装记录中的公网 IPv4，不改配置、不生成链接；其他地址修改仍拒绝。
+fixture; touch "$STATE/agent"; handoff_node --yes >/dev/null 2>&1; touch "$STATE/agent-port"
+# 面板保留 Vision flow 的用户：此时若误生成链接会改写链接文件，测试可据此发现。
+jq '.inbounds[0].settings.clients = [{id: "33333333-3333-4333-8333-333333333333", email: "panel", flow: "xtls-rprx-vision"}]' \
+    "$CONFIG" > "$CONFIG.new" && mv "$CONFIG.new" "$CONFIG"
+before="$(sha256sum "$CONFIG" "$LINK_FILE")"
+[[ "$(address_node refresh 2>&1)" == *'公网 IPv4 未变化：203.0.113.1'* ]]
+output="$( (address_node) 2>&1)" && exit 1
+[[ "$output" == *'只允许 '*' addr refresh 更新记录的公网 IPv4'* ]] || { printf '%s\n' "$output"; exit 1; }
+export TEST_PUBLIC_IP=198.51.100.7
+output="$(status_node 2>&1)"
+[[ "$output" == *'公网 IPv4 已变化：当前 198.51.100.7，记录为 203.0.113.1'*'addr refresh'* ]] || { printf '%s\n' "$output"; exit 1; }
+output="$(address_node refresh 2>&1)"
+[[ "$output" == *'203.0.113.1 → 198.51.100.7（托管中不生成链接）'* && "$output" == *'面板中把这台服务器与节点的连接地址改为 198.51.100.7'* && "$output" != *'vless://'* ]] || { printf '%s\n' "$output"; exit 1; }
+load_metadata
+[[ "$SERVER_IP" == 198.51.100.7 && "$(sha256sum "$CONFIG" "$LINK_FILE")" == "$before" ]] && handoff_active || exit 1
+[[ "$(status_node 2>&1)" != *'公网 IPv4 已变化'* ]]
+[[ -z "$(find "$CONFIG_DIR" -name '.marker.*')" ]]
+unset TEST_PUBLIC_IP
+printf '面板托管：拒绝条件、停用与记录、托管状态显示、冲突操作拦截、收回的拒绝/回滚/成功、无可用配置时重建，托管前提醒与本脚本用户缺失检测、可用配置保留、面板外置模式收回与托管中换 IP 测试通过\n'

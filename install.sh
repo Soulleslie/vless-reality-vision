@@ -6,7 +6,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION='2.9.3'
+SCRIPT_VERSION='2.9.4'
 SCRIPT_PATH="${BASH_SOURCE[0]}"
 XRAY_API='https://api.github.com/repos/XTLS/Xray-core/releases'
 XRAY_BIN='/usr/local/bin/xray'
@@ -1105,6 +1105,11 @@ handoff_status() {
         warn "端口监听：TCP $PORT 由 ${names:-未知程序 }占用，不是面板程序"
     fi
     if [[ -z "$(other_xray_managers)" ]]; then warn '未发现正在运行的面板程序：节点可能不可用。'; fi
+    local current_ip
+    current_ip="$(public_ipv4 2>/dev/null || true)"
+    if [[ -n "$current_ip" && "$current_ip" != "$SERVER_IP" ]]; then
+        warn "公网 IPv4 已变化：当前 $current_ip，记录为 $SERVER_IP。请更新 DNS 与面板中的连接地址，再运行 $(cmd_name) addr refresh。"
+    fi
     say "REALITY SNI：${SNI}:443"
     if [[ "$NODE_MODE" == self ]]; then
         handoff_sni_report
@@ -2641,7 +2646,9 @@ address_node() (
     need_root
     [[ $# -le 2 ]] || fail "用法：$(cmd_name) addr [ip|domain [连接域名]|refresh]"
     load_metadata
-    handoff_guard '修改本脚本的连接地址和链接'
+    if [[ "${1:-}" != refresh ]]; then
+        handoff_guard "修改本脚本的连接地址和链接（托管中只允许 $(cmd_name) addr refresh 更新记录的公网 IPv4）"
+    fi
     local action="${1:-}" domain="${2:-}" answer ip
     if [[ -z "$action" ]]; then
         client_address_status
@@ -2700,10 +2707,23 @@ address_node() (
 )
 refresh_ip() (
     need_root; self_operation_lock; load_metadata
-    handoff_guard '刷新本脚本的链接'
-    local ip
+    local ip old
     ip="$(public_ipv4)" || fail '无法查询当前公网 IPv4。'
     valid_ipv4 "$ip" || fail '公网 IPv4 格式无效，未修改。'
+    # 托管中：客户端链接由面板提供，只更新本脚本记录的公网 IPv4（收回后生成链接时使用）。
+    if handoff_active; then
+        if [[ "$NODE_MODE" == self ]]; then
+            ensure_dns_tool
+            self_dns_check "$SNI" >/dev/null 2>&1 || warn "警告：$SNI 的 A 记录尚未指向当前 VPS（$ip），网站证书续期会失败；请先更新 DNS。"
+        fi
+        if [[ "$ip" == "$SERVER_IP" ]]; then ok "公网 IPv4 未变化：$ip"; return 0; fi
+        old="$SERVER_IP"; SERVER_IP="$ip"
+        write_marker || fail '无法更新安装记录，未修改。'
+        ok "已更新本脚本记录的公网 IPv4：$old → $ip（托管中不生成链接）。"
+        say "  请在面板中把这台服务器与节点的连接地址改为 $ip（使用域名时确认其 A 记录已指向 $ip），客户端随后更新订阅。"
+        if [[ "$NODE_MODE" == self ]]; then say "  确认 DNS 已按预期修改后，运行 $(cmd_name) security-check --accept-dns 更新 DNS 安全基线。"; fi
+        return 0
+    fi
     if [[ "$(client_address_mode)" == domain ]]; then
         ensure_dns_tool
         self_dns_check "$(client_address)" || fail '连接域名 DNS 检查未通过；请手动更新解析，原地址设置保持。'
@@ -4859,8 +4879,8 @@ security_check() {
     [[ $# -le 1 ]] || fail '用法：security-check [--accept-dns]'
     self_operation_lock
     load_metadata
-    handoff_guard '用本脚本的节点参数做认证测试'
     [[ "$NODE_MODE" == self ]] || fail 'security-check 用于自有域名模式；普通模式仍可使用 status。'
+    # 确认 DNS 基线只更新本脚本的 DNS 记录，不涉及节点，托管中同样允许（如 VPS 换 IP 后）。
     if [[ -n "${1:-}" ]]; then
         [[ "$1" == --accept-dns ]] || fail '用法：security-check [--accept-dns]'
         warn '此操作只确认当前 DNS 基线，不会修改 DNS；应先独立确认注册商和 DNS 账户安全。'
@@ -4868,6 +4888,7 @@ security_check() {
         security_dns_baseline "$SNI" || fail '无法保存直连且一致的 DNS 基线。'
         ok 'DNS 安全基线已确认。'; return 0
     fi
+    handoff_guard '用本脚本的节点参数做认证测试'
     local SELF_CHECK_FAILURES=0 baseline=0 tmp
     self_report 'Xray TCP 443 正常运行且监听归属正确' security_xray_listener
     self_report 'Nginx 服务运行' systemctl is-active --quiet nginx
