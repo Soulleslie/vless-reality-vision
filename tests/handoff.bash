@@ -22,14 +22,18 @@ systemctl() {
         is-enabled) [[ "$unit" == xray ]] && flag xray-enabled ;;
         disable) rm -f "$STATE/xray-enabled"; [[ "$*" != *--now* ]] || rm -f "$STATE/xray-active" ;;
         enable) touch "$STATE/xray-enabled" ;;
-        start|restart) flag start-fails || touch "$STATE/xray-active" ;;
-        stop) rm -f "$STATE/xray-active" ;;
+        start|restart)
+            if flag start-fails-once; then rm -f "$STATE/start-fails-once"; return 1; fi
+            flag start-fails || touch "$STATE/xray-active" ;;
+        stop) rm -f "$STATE/xray-active"; touch "$STATE/stopped-$unit" ;;
         show) printf '%s\n' 4242 ;;
         *) return 1 ;;
     esac
 }
 ss() {
     if [[ "$*" == *-ltn* ]] && flag agent-port; then printf '%s\n' 'LISTEN 0 8192 *:443 *:* users:(("mmw-agent",pid=266031,fd=6))'; fi
+    # 面板外置模式：本脚本 xray.service 的主进程（systemctl show 返回 4242）运行面板的配置。
+    if [[ "$*" == *-ltn* ]] && flag own-port; then printf '%s\n' 'LISTEN 0 4096 *:443 *:* users:(("xray",pid=4242,fd=3))'; fi
     return 0
 }
 test_xray() { case "$1" in uuid) printf '22222222-2222-4222-8222-222222222222\n' ;; run) return 0 ;; esac; }
@@ -171,4 +175,51 @@ rm -f "$STATE/agent"
 # 旧配置没有 default 标记但仍含链接中的 UUID：不算缺失。
 jq '.inbounds[0].settings.clients = [{id: "00000000-0000-4000-8000-000000000000", flow: "xtls-rprx-vision"}]' "$CONFIG" > "$CONFIG.new" && mv "$CONFIG.new" "$CONFIG"
 ! script_user_missing || exit 1
-printf '面板托管：拒绝条件、停用与记录、托管状态显示、冲突操作拦截、收回的拒绝/回滚/成功、无可用配置时重建，以及托管前提醒与本脚本用户缺失检测测试通过\n'
+
+# 8. 托管时保存可用配置：面板已替换用户时沿用之前保存的本脚本配置；没有可用配置时提示收回须 --rebuild。
+fixture; touch "$STATE/agent"; panel_rewrite
+output="$(handoff_node --yes 2>&1)"
+[[ "$output" == *'沿用之前保存的可用配置'* ]] || { printf '%s\n' "$output"; exit 1; }
+jq -e '.inbounds[0].settings.clients[0].id == "00000000-0000-4000-8000-000000000000"' "$(good_config_file)" >/dev/null
+fixture; touch "$STATE/agent"; rm -f -- "$(good_config_file)"
+jq '.inbounds[0].streamSettings.realitySettings.shortIds = ["ffffffffffffffff"]' "$CONFIG" > "$CONFIG.new" && mv "$CONFIG.new" "$CONFIG"
+output="$(handoff_node --yes 2>&1)"
+[[ "$output" == *'没有可用的已保存配置'*'takeback --rebuild'* ]] || { printf '%s\n' "$output"; exit 1; }
+# 托管中拒绝修改时，给出可行的让出方式（面板外置模式同样占用端口）。
+output="$( (port_node 8443) 2>&1)" || true
+[[ "$output" == *'停止面板程序（如 systemctl stop mmw-agent）'* && "$output" != *'改回外置'* ]] || { printf '%s\n' "$output"; exit 1; }
+# 收回被拒绝时说明已保存配置不可用的原因。
+rm -f "$STATE/agent"
+[[ "$( (takeback_node --yes) 2>&1)" == *'尚未保存可用配置'* ]]
+fixture; touch "$STATE/agent"; handoff_node --yes >/dev/null 2>&1; rm -f "$STATE/agent"
+jq '.inbounds[0].streamSettings.realitySettings.shortIds = ["ffffffffffffffff"]' "$(good_config_file)" > "$TEST_DIR/bad-good" \
+    && mv "$TEST_DIR/bad-good" "$(good_config_file)"
+[[ "$( (takeback_node --yes) 2>&1)" == *'与安装记录不一致：REALITY Short ID'* ]]
+
+# 9. 面板外置模式：面板启用并运行本脚本的 xray.service（使用面板的配置）。
+fixture; touch "$STATE/agent"; handoff_node --yes >/dev/null 2>&1
+panel_rewrite; touch "$STATE/xray-active" "$STATE/xray-enabled" "$STATE/own-port"
+output="$(status_node 2>&1)"
+[[ "$output" == *'由面板的外置模式使用'* && "$output" != *'可能与面板争抢端口'* && "$output" != *'不是面板程序'* ]] || { printf '%s\n' "$output"; exit 1; }
+# 面板程序仍在运行：拒绝，配置与服务不变。
+panel_config="$(sha256sum "$CONFIG")"
+output="$( (takeback_node --yes) 2>&1)" && exit 1
+[[ "$output" == *'面板外置模式'*'systemctl stop mmw-agent'* ]] || { printf '%s\n' "$output"; exit 1; }
+[[ "$(sha256sum "$CONFIG")" == "$panel_config" ]] && flag xray-active && flag xray-enabled && handoff_active && ! flag stopped-xray || exit 1
+# 其他程序占用端口：同样给出可行的让出方式。
+rm -f "$STATE/own-port"; touch "$STATE/agent-port"
+output="$( (takeback_node --yes) 2>&1)" && exit 1
+[[ "$output" == *'仍由 mmw-agent(266031) 占用'*'停止面板程序'* && "$output" != *'改回外置'* ]] || { printf '%s\n' "$output"; exit 1; }
+rm -f "$STATE/agent-port"; touch "$STATE/own-port"
+# 面板程序已停止、收回启动失败：恢复面板配置，原服务重新运行且保持开机自启。
+rm -f "$STATE/agent"; touch "$STATE/start-fails-once"
+output="$( (takeback_node --yes) 2>&1)" && exit 1
+[[ "$output" == *'先停止它'* && "$output" == *'收回失败'* ]] || { printf '%s\n' "$output"; exit 1; }
+[[ "$(sha256sum "$CONFIG")" == "$panel_config" ]] && handoff_active && flag stopped-xray && flag xray-active && flag xray-enabled || exit 1
+# 成功：先停止原服务，换成本脚本的配置（UUID 不变）并启动。
+rm -f "$STATE/stopped-xray"
+output="$(takeback_node --yes 2>&1)"
+[[ "$output" == *'已收回由本脚本管理'* && "$output" == *'vless://00000000-0000-4000-8000-000000000000@'* ]] || { printf '%s\n' "$output"; exit 1; }
+flag stopped-xray && ! handoff_active && flag xray-active && flag xray-enabled && ! config_has_foreign "$CONFIG" || exit 1
+[[ -z "$(find "$CONFIG_DIR" -name '.change-backup.*')" ]]
+printf '面板托管：拒绝条件、停用与记录、托管状态显示、冲突操作拦截、收回的拒绝/回滚/成功、无可用配置时重建，托管前提醒与本脚本用户缺失检测、可用配置保留与面板外置模式收回测试通过\n'

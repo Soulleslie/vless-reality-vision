@@ -6,7 +6,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION='2.9.1'
+SCRIPT_VERSION='2.9.2'
 SCRIPT_PATH="${BASH_SOURCE[0]}"
 XRAY_API='https://api.github.com/repos/XTLS/Xray-core/releases'
 XRAY_BIN='/usr/local/bin/xray'
@@ -1023,12 +1023,11 @@ config_drift_report() {
 }
 # 端口监听：核对监听者是否为本脚本的 Xray（xray.service 的主进程），否则写明占用者。
 port_listener_report() {
-    local names main_pid name managed=0
+    local names name managed=0
     if [[ -z "$(ss -H -ltn "sport = :$PORT" 2>/dev/null)" ]]; then warn "端口监听：TCP $PORT 无程序监听"; return 0; fi
     names="$(port_listener_names)"
     if [[ -z "$names" ]]; then ok '端口监听：正常'; return 0; fi
-    main_pid="$(systemctl show -p MainPID --value xray 2>/dev/null)" || main_pid=''
-    if [[ "$names" =~ ^xray\(([0-9]+)\)\ $ && "${BASH_REMATCH[1]}" == "$main_pid" ]]; then
+    if own_xray_listening; then
         ok '端口监听：正常（本脚本的 Xray）'
         return 0
     fi
@@ -1047,7 +1046,24 @@ handoff_file() { printf '%s/.vless-reality-handoff' "$CONFIG_DIR"; }
 handoff_active() { [[ -f "$(handoff_file)" && ! -L "$(handoff_file)" ]]; }
 handoff_guard() {
     handoff_active || return 0
-    fail "节点已交给面板托管：$1会与面板冲突，已拒绝。节点请在面板中修改，客户端使用面板的订阅；如需收回由本脚本管理，先在面板中删除这台服务器（或改回外置 Xray），再运行 $(cmd_name) takeback。"
+    fail "节点已交给面板托管：$1会与面板冲突，已拒绝。节点请在面板中修改，客户端使用面板的订阅；如需收回由本脚本管理，先在面板中删除这台服务器，或停止面板程序（如 systemctl stop mmw-agent），再运行 $(cmd_name) takeback。"
+}
+# 端口由本脚本 xray.service 的主进程监听（面板的外置模式也会这样运行它自己的配置）。
+own_xray_listening() {
+    local names main_pid
+    names="$(port_listener_names)"
+    main_pid="$(systemctl show -p MainPID --value xray 2>/dev/null)" || return 1
+    [[ "$main_pid" =~ ^[1-9][0-9]*$ && "$names" =~ ^xray\(([0-9]+)\)\ $ && "${BASH_REMATCH[1]}" == "$main_pid" ]]
+}
+# 已保存的可用配置不能用于收回的原因；无输出表示可用。
+good_config_problems() {
+    local good problems
+    good="$(good_config_file)"
+    if [[ -L "$good" ]]; then printf '已保存的可用配置是符号链接，不予使用\n'; return 0; fi
+    if [[ ! -f "$good" ]]; then printf '尚未保存可用配置（例如节点由旧版本安装，且交给面板前未运行过 status / show）\n'; return 0; fi
+    problems="$(config_integrity_problems "$good" nogood)"
+    if [[ -n "$problems" ]]; then printf '已保存的可用配置与安装记录不一致：%s\n' "${problems//$'\n'/；}"; return 0; fi
+    config_ok "$good" || printf '已保存的可用配置未通过当前 Xray 程序的检查（SNI 与网站域名不一致，或 Xray 程序被替换）\n'
 }
 # 监听端口的进程，格式为“名称(PID) ”；读不到进程信息时为空。
 port_listener_names() {
@@ -1066,13 +1082,20 @@ handoff_status() {
     manager="$(sed -n 's/^manager=//p' "$(handoff_file)")"
     since="$(sed -n 's/^time=//p' "$(handoff_file)")"
     ok "节点状态：已交给面板托管（${manager:-面板}，${since:-时间未知} 起）"
-    if ! systemctl is-active --quiet xray && ! systemctl is-enabled --quiet xray 2>/dev/null; then
+    local external=0
+    if [[ -n "$(other_xray_managers)" ]] && systemctl is-active --quiet xray && own_xray_listening; then external=1; fi
+    if (( external )); then
+        ok "本脚本的 Xray 服务：由面板的外置模式使用，运行面板的配置（TCP $PORT）"
+        say "  收回前须在面板中删除这台服务器，或停止面板程序（如 systemctl stop mmw-agent），否则面板会继续改写配置。"
+    elif ! systemctl is-active --quiet xray && ! systemctl is-enabled --quiet xray 2>/dev/null; then
         ok '本脚本的 Xray：已停用且不开机自启（托管中，正常）'
     else
         warn "本脚本的 Xray 正在运行或会开机自启，可能与面板争抢端口：请执行 systemctl disable --now xray"
     fi
     names="$(port_listener_names)"
-    if names_are_managers "$names"; then
+    if (( external )); then
+        :
+    elif names_are_managers "$names"; then
         ok "端口监听：TCP $PORT 由 ${names% } 运行（面板节点）"
     elif [[ -z "$(ss -H -ltn "sport = :$PORT" 2>/dev/null)" ]]; then
         warn "端口监听：TCP $PORT 无程序监听，面板节点可能没有运行"
@@ -1082,11 +1105,26 @@ handoff_status() {
     if [[ -z "$(other_xray_managers)" ]]; then warn '未发现正在运行的面板程序：节点可能不可用。'; fi
     say "REALITY SNI：${SNI}:443"
     if [[ "$NODE_MODE" == self ]]; then
+        handoff_sni_report
         if self_tls_check "$SNI" 127.0.0.1:8443; then ok '本地网站：TLS 1.3 / X25519 / H2 正常（面板节点的伪装目标）'; else warn '本地网站验证失败：面板节点的伪装可能受影响'; fi
         website_settings_line
         cert_status
     fi
     say '客户端请使用面板的订阅；本脚本保存的链接已失效。'
+}
+# 托管中（自有域名）：面板写入的配置里，以本机网站为目标的 REALITY 入站是否使用当前网站域名作为 SNI。
+handoff_sni_report() {
+    local names
+    [[ -f "$CONFIG" && ! -L "$CONFIG" ]] || return 0
+    names="$(jq -r '[.inbounds[]? | select(.streamSettings.security == "reality")
+        | select((.streamSettings.realitySettings.target // .streamSettings.realitySettings.dest // "") == "127.0.0.1:8443")
+        | .streamSettings.realitySettings.serverNames[]?] | unique | join(" ")' "$CONFIG" 2>/dev/null)" || return 0
+    [[ -n "$names" ]] || return 0
+    if [[ " $names " == *" $SNI "* ]]; then
+        ok "面板节点 SNI：与网站域名 $SNI 一致"
+    else
+        warn "面板节点 SNI：${names}，与网站域名 $SNI 不一致，节点无法连接；请在面板中把 SNI 改为 $SNI。"
+    fi
 }
 handoff_node() {
     need_root
@@ -1106,7 +1144,16 @@ handoff_node() {
         confirm '确定交给面板托管？[y/N]：' || { say '已取消，未做任何修改。'; return 0; }
     fi
     # 托管前保存可用配置，供 takeback 恢复本脚本的节点（UUID/密钥不变）。
-    save_good_config || warn '当前配置无法保存为可用配置；之后收回管理可能需要重新安装节点。'
+    # 面板接入后可能已替换用户或追加内容：这时保留之前保存的本脚本配置，不用面板的配置覆盖它。
+    if [[ -z "$(good_config_problems)" ]] && { config_has_foreign "$CONFIG" || script_user_missing; }; then
+        say '当前配置已被面板改动，沿用之前保存的可用配置：收回时 UUID 与密钥不变。'
+    elif ! save_good_config; then
+        if [[ -z "$(good_config_problems)" ]]; then
+            say '当前配置已被改动，沿用之前保存的可用配置：收回时 UUID 与密钥不变。'
+        else
+            warn "当前配置已被改动，且没有可用的已保存配置：之后收回须运行 $(cmd_name) takeback --rebuild（生成新的 UUID 与密钥）。"
+        fi
+    fi
     systemctl disable --now xray >/dev/null 2>&1 || fail '停用本脚本的 Xray 失败，未进入托管。'
     tmp="$(mktemp "$CONFIG_DIR/.handoff.XXXXXX")" || fail '无法写入托管记录。'
     if ! printf 'vless-reality-handoff-v1\nmanager=%s\ntime=%s\n' "${managers% }" "$(date '+%F %T')" > "$tmp" \
@@ -1127,19 +1174,29 @@ takeback_node() {
     self_operation_lock
     load_metadata
     handoff_active || { ok '节点不在面板托管状态，无需收回。'; return 0; }
-    local names good backup managers mode=restore uuid keys=()
+    local names problems backup managers mode=restore uuid keys=() own=0 own_enabled=0
     names="$(port_listener_names)"
+    managers="$(other_xray_managers)"
     if [[ -n "$names" || -n "$(ss -H -ltn "sport = :$PORT" 2>/dev/null)" ]]; then
-        fail "TCP $PORT 仍由 ${names:-其他程序 }占用：请先在面板中删除这台服务器（或改回外置 Xray），再运行 takeback。"
+        if own_xray_listening; then
+            # 面板的外置模式会启用并运行本脚本的 xray.service（使用面板写入的配置）。
+            [[ -z "$managers" ]] || fail "TCP $PORT 由本脚本的 Xray 服务运行面板的配置（面板外置模式），面板程序（${managers% }）仍在运行：请先在面板中删除这台服务器，或停止面板程序（如 systemctl stop mmw-agent），再运行 takeback。"
+            own=1
+        else
+            fail "TCP $PORT 仍由 ${names:-其他程序 }占用：请先在面板中删除这台服务器，或停止面板程序（如 systemctl stop mmw-agent），再运行 takeback。"
+        fi
     fi
-    good="$(good_config_file)"
-    if [[ ! -f "$good" || -L "$good" || -n "$(config_integrity_problems "$good" nogood)" ]] || ! config_ok "$good"; then
-        (( rebuild )) || fail "没有可用的已保存配置，无法直接收回：可运行 $(cmd_name) takeback --rebuild，保留网站、证书、端口和 SNI，生成新的 UUID 与 REALITY 密钥重建节点（客户端需重新导入）。"
+    problems="$(good_config_problems)"
+    if [[ -n "$problems" ]]; then
+        (( rebuild )) || fail "没有可用的已保存配置，无法直接收回（${problems%$'\n'}）：可运行 $(cmd_name) takeback --rebuild，保留网站、证书、端口和 SNI，生成新的 UUID 与 REALITY 密钥重建节点（客户端需重新导入）。"
         mode=rebuild
     fi
-    managers="$(other_xray_managers)"
     if [[ -n "$managers" ]]; then
-        warn "面板程序仍在运行：${managers% }。即使已改回外置模式，它仍可能改写配置；建议在面板中删除这台服务器。"
+        warn "面板程序仍在运行：${managers% }。它仍可能改写配置；建议在面板中删除这台服务器，或停止面板程序。"
+    fi
+    if (( own )); then
+        say "TCP $PORT 当前由本脚本的 Xray 服务运行面板留下的配置，收回时会先停止它，再换成本脚本的配置。"
+        if systemctl is-enabled --quiet xray 2>/dev/null; then own_enabled=1; fi
     fi
     if [[ "$mode" == restore ]]; then
         say '将用最近一次确认可用的配置恢复本脚本的节点并启动 Xray（UUID、密钥不变），之后客户端改用本脚本的链接。'
@@ -1153,11 +1210,15 @@ takeback_node() {
     fi
     backup="$(mktemp -d "$CONFIG_DIR/.change-backup.XXXXXX")" || fail '无法创建配置备份，未修改。'
     backup_state "$backup" || { rm -rf -- "$backup"; fail '备份节点配置失败，未修改。'; }
+    if (( own )) && ! systemctl stop xray >/dev/null 2>&1; then
+        rm -rf -- "$backup"; fail '无法停止正在运行面板配置的 Xray 服务，未修改。'
+    fi
     if [[ "$mode" == rebuild ]]; then
         uuid="$($XRAY_BIN uuid)" || uuid=''
         mapfile -t keys < <(generate_reality_keys)
         if [[ ! "$uuid" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || (( ${#keys[@]} != 2 )); then
             rm -rf -- "$backup"
+            if (( own )); then systemctl start xray >/dev/null 2>&1 || true; fi
             fail '无法生成新的 UUID 或 REALITY 密钥，未修改。'
         fi
         PUBLIC_KEY="${keys[1]}"; SHORT_ID="$(openssl rand -hex 8)"
@@ -1176,6 +1237,11 @@ takeback_node() {
     systemctl disable --now xray >/dev/null 2>&1 || true
     restore_state "$backup" 0 || fail "恢复失败，备份保留在 $backup；请检查后重试。"
     rm -rf -- "$backup"
+    if (( own )); then
+        # 恢复收回前的运行状态：本脚本的 Xray 服务继续运行面板留下的配置。
+        if (( own_enabled )); then systemctl enable xray >/dev/null 2>&1 || true; fi
+        systemctl start xray >/dev/null 2>&1 || warn '收回前运行的 Xray 服务未能重新启动，请检查 systemctl status xray。'
+    fi
     fail '收回失败：本脚本的 Xray 未能正常启动，已恢复原配置并保持托管状态。'
 }
 show_command() {
@@ -2051,7 +2117,7 @@ run_node_job() {
     shift 2
     # 传输切换的恢复任务本身用于处理未完成记录，其余任务须等待恢复完成。
     if transport_pending && [[ "$1" != __transport-recover ]]; then transport_pending_message; return 3; fi
-    [[ "$1" == __transport-recover ]] || handoff_guard '修改节点'
+    [[ "$1" == __transport-recover || "$1" == __self-domain-handoff ]] || handoff_guard '修改节点'
     need_command systemd-run
     script_path="$(readlink -f -- "$SCRIPT_PATH")" || fail '无法找到当前管理脚本。'
     [[ -f "$script_path" && -r "$script_path" ]] || fail '当前管理脚本不是可读取的普通文件。'
@@ -2414,8 +2480,8 @@ sni_node() {
     need_root
     [[ $# -le 1 ]] || fail "用法：$(cmd_name) sni [新域名|auto]"
     load_metadata
-    handoff_guard '修改节点'
     if [[ "$NODE_MODE" == self ]]; then change_self_domain "$@"; return; fi
+    handoff_guard '修改节点'
     local new unit=vless-reality-sni
     # 自动优选在前台测速并显示结果，后台任务只提交已选定的域名。
     read_new_sni "${1:-}" || return 0
@@ -4410,8 +4476,12 @@ check_self() {
     return 0
 }
 change_self_domain() {
-    local domain="${1:-}"
-    handoff_guard '更换自有域名（同时修改 Xray 配置）'
+    local domain="${1:-}" handoff=0
+    if handoff_active; then
+        handoff=1
+        say '节点已交给面板托管：只更换本脚本的网站与证书，不修改 Xray 配置（Xray 由面板运行）。'
+        say '完成后须在面板中把节点的 SNI 改为新域名，在此之前节点暂时无法连接。'
+    fi
     if [[ -z "$domain" ]]; then
         [[ -t 0 ]] || fail '请指定新自有域名；不支持 auto。'
         self_prompt_domain || { say '已取消修改。'; return 0; }
@@ -4421,10 +4491,95 @@ change_self_domain() {
     valid_host "$domain" || fail '新自有域名格式无效；自有域名模式不允许 auto。'
     [[ "$domain" != "$SNI" ]] || { ok '域名未改变。'; return 0; }
     self_dns_precheck "$domain" || fail '新域名预检未通过；原节点保持不变。'
+    if (( handoff )); then
+        run_node_job vless-reality-self-change "即将为新域名申请证书并切换网站；Xray 不会重启。" __self-domain-handoff "$domain" \
+            || fail '域名修改失败，网站与证书已恢复为原域名；查看 journalctl -u vless-reality-self-change。'
+        load_metadata
+        [[ "$SNI" == "$domain" ]] || fail "后台任务已结束，但网站域名不是 $domain；请查看 journalctl -u vless-reality-self-change。"
+        ok "网站与证书已改为 $domain；Xray 配置与面板节点未修改。"
+        say '接下来请在面板中修改这个 VLESS REALITY 节点：'
+        say "  - SNI（serverNames）改为 $domain；"
+        say '  - 目标（target / dest）保持 127.0.0.1:8443，不要改；'
+        say "  - 连接地址如使用域名，也改为 $domain；客户端随后更新订阅。"
+        say "修改后可运行 $(cmd_name) status 确认面板节点的 SNI 与网站域名一致。"
+        return 0
+    fi
     run_node_job vless-reality-self-change "即将申请新证书，成功后须重新导入链接。$NODE_JOB_NOTE" __self-domain "$domain" \
         || fail '域名修改失败；查看 journalctl -u vless-reality-self-change。'
     show_node
 }
+# 托管中更换自有域名：只换证书、Nginx 站点、安装记录和已保存的可用配置；不改动 Xray 配置（属于面板）与服务。
+# 由独立 systemd 任务运行；任一步失败都恢复原域名的站点、证书引用与记录。
+self_domain_handoff_apply() (
+    need_root; self_operation_lock; load_metadata
+    [[ "$NODE_MODE" == self && $# == 1 ]] || fail '仅自有域名模式支持更换域名。'
+    handoff_active || fail '节点不在面板托管状态；请用 sni 同步修改网站、证书和 Xray。'
+    self_cleanup_preflight || fail '管理文件已改变，无法安全修改。'
+    local domain="${1,,}" old_sni="$SNI" backup committed=0 timer_active=0 record='' new_ip good tmp
+    valid_host "$domain" || fail '域名无效。'
+    [[ "$domain" != "$old_sni" ]] || { ok '域名未改变。'; return 0; }
+    self_dns_check "$domain" || fail '新域名 DNS 检查失败。'
+    new_ip="$(public_ipv4)" || fail '无法确认当前公网 IPv4。'
+    valid_ipv4 "$new_ip" || fail '公网 IPv4 格式无效。'
+    SELF_METHOD="$(self_state method)"; SELF_EMAIL="$(self_state email)"
+    good="$(good_config_file)"
+    backup="$(mktemp -d "$SELF_DIR/work/domain-backup.XXXXXX")" || fail '无法创建备份。'
+    if ! cp -a "$MARKER" "$backup/marker" || ! cp -a "$SELF_SITE" "$backup/nginx-site.conf" \
+        || ! cp -a "$SELF_DIR/state.json" "$SELF_DIR/files.sha256" "$backup/" \
+        || { [[ -f "$good" ]] && ! cp -a "$good" "$backup/good.json"; }; then
+        rm -rf -- "$backup"; fail '无法备份网站与安装记录。'
+    fi
+    for record in security-dns.json renew-test.json; do
+        if [[ -f "$SELF_DIR/$record" ]] && ! cp -a "$SELF_DIR/$record" "$backup/"; then rm -rf -- "$backup"; fail '无法备份证书记录。'; fi
+    done
+    systemctl is-active --quiet vless-reality-cert.timer && timer_active=1
+    # 回滚不触碰 Xray 配置：托管期间它属于面板，面板可能随时改写。
+    trap 'rc=$?; trap - EXIT; if (( ! committed )); then
+        if ! cp -a "$backup/nginx-site.conf" "$SELF_SITE" || ! cp -a "$backup/state.json" "$backup/files.sha256" "$SELF_DIR/" \
+            || ! cp -a "$backup/marker" "$MARKER"; then
+            warn "域名文件回滚未完成，保留备份：$backup" >&2; exit 1
+        fi
+        if [[ -f "$backup/good.json" ]]; then
+            if ! cp -a "$backup/good.json" "$good"; then warn "可用配置回滚失败，保留备份：$backup" >&2; exit 1; fi
+        elif ! rm -f -- "$good"; then warn "可用配置回滚失败，保留备份：$backup" >&2; exit 1; fi
+        for record in renew-test.json security-dns.json; do
+            if [[ -f "$backup/$record" ]]; then
+                if ! cp -a "$backup/$record" "$SELF_DIR/"; then warn "域名记录回滚失败，保留备份：$backup" >&2; exit 1; fi
+            elif ! rm -f "$SELF_DIR/$record"; then warn "域名记录回滚失败，保留备份：$backup" >&2; exit 1; fi
+        done
+        if ! nginx -t || ! systemctl reload nginx; then warn "原域名网站未能恢复，保留备份：$backup" >&2; exit 1; fi
+    fi
+    if (( timer_active )) && ! systemctl start vless-reality-cert.timer; then warn "续期任务未恢复，保留备份：$backup" >&2; exit 1; fi
+    rm -rf -- "$backup"; exit "$rc"' EXIT
+    if (( timer_active )); then systemctl stop vless-reality-cert.timer; fi
+    if systemctl is-active --quiet vless-reality-cert.service; then systemctl stop vless-reality-cert.service; fi
+    if [[ "$SELF_METHOD" == http ]]; then
+        if ! { self_nginx_write "$old_sni" yes "$domain" && self_nginx_apply; }; then fail '新域名 HTTP 验证入口失败。'; fi
+    fi
+    self_issue_cert "$domain" || fail '新域名证书申请失败。'
+    if ! { self_nginx_write "$domain" && self_nginx_apply; }; then fail '新域名 Nginx 配置失败。'; fi
+    self_wait_tls "$domain" || fail '新域名网站验证失败。'
+    SNI="$domain"; SERVER_IP="$new_ip"
+    write_marker || fail '安装记录更新失败。'
+    # 已保存的可用配置随之改用新域名，收回时与网站一致；无法同步时删除，收回改用 --rebuild。
+    if [[ -f "$good" && ! -L "$good" ]]; then
+        tmp="$(mktemp "$CONFIG_DIR/.good.XXXXXX")" || fail '无法更新已保存的可用配置。'
+        if jq --arg sni "$domain" '(.inbounds[] | select(.protocol=="vless") | .streamSettings.realitySettings.serverNames)=[$sni]' "$good" > "$tmp" \
+            && chmod 600 "$tmp" && config_ok "$tmp" && mv -f -- "$tmp" "$good"; then
+            :
+        else
+            rm -f -- "$tmp" "$good" || fail '无法更新已保存的可用配置。'
+            warn "已保存的可用配置无法改用新域名，已删除；之后收回须运行 $(cmd_name) takeback --rebuild。"
+        fi
+    fi
+    self_renew_test "$domain" || fail '新域名证书续期验证失败。'
+    jq --arg domain "$domain" '.domain=$domain' "$SELF_DIR/state.json" > "$backup/new-state.json" || fail '无法更新网站记录。'
+    if ! mv "$backup/new-state.json" "$SELF_DIR/state.json" || ! self_track "$SELF_DIR/state.json"; then fail '无法更新网站记录。'; fi
+    if ! security_dns_baseline "$SNI"; then rm -f "$SELF_DIR/security-dns.json"; warn '新域名 DNS 基线未保存，请独立核对后手动确认。'; fi
+    # shellcheck disable=SC2034 # 由 EXIT trap 读取。
+    committed=1
+    ok "自有域名的证书与网站已改为 $domain；Xray 配置未修改，请在面板中把节点 SNI 改为新域名。"
+)
 self_domain_apply() (
     need_root; self_operation_lock; load_metadata
     [[ "$NODE_MODE" == self && $# == 1 ]] || fail '仅自有域名模式支持同步域名修改。'
@@ -4773,7 +4928,7 @@ VLESS + REALITY + Vision 节点管理脚本 v${SCRIPT_VERSION}
   transport [status|tcp|xhttp]  查看或切换 TCP + Vision / XHTTP 传输
   transport recover             恢复中断的传输切换
   port [新端口]                修改端口
-  sni [新域名|auto]            修改或自动优选 REALITY 伪装域名
+  sni [新域名|auto]            修改或自动优选 REALITY 伪装域名（自有域名托管中：只换网站与证书）
   sni-best                     查看当前测速延迟最低的域名，不修改节点
   tfo [on|off]                 查看或切换 TCP Fast Open
   vlessenc [on [native|xorpub|random]|off]  查看或切换 VLESS Encryption 模式
@@ -4926,6 +5081,7 @@ main() {
         website-random) shift; website_random "$@" ;;
         cert) shift; cert_command "$@" ;;
         __self-domain) shift; self_domain_apply "$@" ;;
+        __self-domain-handoff) shift; self_domain_handoff_apply "$@" ;;
         __cert-renew) self_cert_renew ;;
         __cert-alert) self_cert_alert ;;
         show) show_command ;;
