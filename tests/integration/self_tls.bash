@@ -132,7 +132,8 @@ legacy_address() {
     ADDR_MODE="$1"; ADDR_DOMAIN="${2:-}"; write_marker; show_node >/dev/null
 }
 refresh_address() (
-    public_ipv4() { printf '%s' "$1"; }
+    refresh_ip_value="$1"
+    public_ipv4() { printf '%s' "$refresh_ip_value"; }
     self_dns_check() { return 0; }
     address_node refresh > "$TEST_DIR/address.log"
 )
