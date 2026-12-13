@@ -224,6 +224,23 @@ jq -e '.inbounds[0].streamSettings.realitySettings.serverNames == ["third.exampl
 jq '.inbounds[0].streamSettings.realitySettings.serverNames = ["third.example.com"]' "$CONFIG" > "$CONFIG.new" && mv "$CONFIG.new" "$CONFIG"
 [[ "$(handoff_sni_report 2>&1)" == *'与网站域名 third.example.com 一致'* ]]
 [[ "$(sni_node third.example.com 2>&1)" == *'域名未改变'* ]]
+# 托管中：确认 DNS 安全基线允许执行（换 IP 后使用），完整安全检查仍拒绝。
+rm -f "$SELF_DIR/security-dns.json"
+security_check --accept-dns > "$TEST_DIR/accept.log" 2>&1 || { cat "$TEST_DIR/accept.log"; exit 1; }
+jq -e '.domain == "third.example.com"' "$SELF_DIR/security-dns.json" >/dev/null
+output="$( (security_check) 2>&1)" && exit 1
+[[ "$output" == *'节点已交给面板托管'* ]] || { printf '%s\n' "$output"; exit 1; }
+# 托管中换 IP：只更新记录的公网 IPv4，提示更新面板与 DNS 基线；DNS 未指向新 IP 时警告。
+(
+    public_ipv4() { printf '198.51.100.9'; }
+    link_before="$(sha256sum "$LINK_FILE" "$CONFIG")"
+    output="$(refresh_ip 2>&1)"
+    [[ "$output" == *'→ 198.51.100.9'* && "$output" == *'security-check --accept-dns'* && "$output" != *'A 记录尚未指向'* ]] || { printf '%s\n' "$output"; exit 1; }
+    [[ "$(sed -n 4p "$MARKER")" == 198.51.100.9 && "$(sha256sum "$LINK_FILE" "$CONFIG")" == "$link_before" ]]
+    self_dns_check() { return 1; }
+    public_ipv4() { printf '198.51.100.10'; }
+    [[ "$(refresh_ip 2>&1)" == *'A 记录尚未指向当前 VPS（198.51.100.10）'* ]]
+)
 # 已保存的可用配置无法改用新域名时删除它（收回改用 --rebuild），域名仍完成切换。
 printf '{}\n' > "$(good_config_file)"; chmod 600 "$(good_config_file)"
 self_domain_handoff_apply fourth.example.com > "$TEST_DIR/handoff-domain.log" 2>&1 || { cat "$TEST_DIR/handoff-domain.log"; exit 1; }
