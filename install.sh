@@ -6,7 +6,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION='3.0.0'
+SCRIPT_VERSION='3.0.1'
 SCRIPT_PATH="${BASH_SOURCE[0]}"
 XRAY_API='https://api.github.com/repos/XTLS/Xray-core/releases'
 XRAY_BIN='/usr/local/bin/xray'
@@ -1770,15 +1770,6 @@ transport_digest() {
     printf '%s' "${sum%% *}"
 }
 
-transport_record() {
-    local dir="$1" active="$2" next_marker="$3" old_cfg new_cfg old_marker new_marker
-    old_cfg="$(transport_digest "$dir/config.json")" && new_cfg="$(transport_digest "$dir/transport.json")" \
-        && old_marker="$(transport_digest "$dir/.vless-reality-owned")" && new_marker="$(transport_digest "$next_marker")" || return 1
-    jq -n --arg old_cfg "$old_cfg" --arg new_cfg "$new_cfg" --arg old_marker "$old_marker" --arg new_marker "$new_marker" --argjson active "$active" \
-        '{schema:"vless-reality-transport-1",old_cfg:$old_cfg,new_cfg:$new_cfg,old_marker:$old_marker,new_marker:$new_marker,active:$active}' \
-        > "$dir/transport-state.json"
-}
-
 transport_link_safe() {
     if [[ -e "$LINK_FILE" || -L "$LINK_FILE" ]]; then
         [[ -f "$LINK_FILE" && ! -L "$LINK_FILE" && "$(stat -c '%u:%a' "$LINK_FILE")" == "$EUID:600" ]] || return 1
@@ -2084,7 +2075,14 @@ update_menu() {
     say "当前 Xray 版本：$(installed_version || true)"
     say '可用版本见 https://github.com/XTLS/Xray-core/releases（只接受正式稳定版）。'
     read -r -p '输入要安装的版本号（如 v26.1.18）；直接回车升级到最新稳定版：' answer || return 0
+    confirm "将${answer:+切换到 Xray $answer}${answer:-升级 Xray 到最新稳定版}并重启 Xray，确定执行？[y/N]：" || { say '已取消，未做任何修改。'; return 0; }
     update_node ${answer:+"$answer"}
+}
+# 菜单中会直接修改的项目先确认（v3.0 重新编号后，按旧编号习惯选择不会误触）；命令行用法不受影响。
+menu_confirm() {
+    confirm "$1确定执行？[y/N]：" && return 0
+    say '已取消，未做任何修改。'
+    return 1
 }
 
 # 更新管理脚本本身：下载 main 分支脚本，校验后原子替换。不重启 Xray，不修改节点配置或链接。
@@ -4489,6 +4487,7 @@ show_menu() {
     say ' 24. 更新管理脚本（节点不变）'
     say ' 00. 退出'
     say '=================================='
+    say " ${YELLOW}提示：v3.0 起菜单已重新编号，请按上面的编号选择。${RESET}"
     menu_status
     say
 }
@@ -4501,8 +4500,11 @@ menu_action() {
         9) warn '操作后旧链接立即失效。'; rotate_keys_node ;;
         10) port_node ;; 11) update_menu ;; 12) sni_node ;;
         13) website_menu ;; 14) cert_command status ;; 15) cert_command renew-test ;;
-        16) check_self ;; 17) security_check ;; 18) panel_menu ;; 19) security_apply ;;
-        20) log_node ;; 21) uninstall_node ;; 22) website_random ;; 23) cert_command token ;;
+        16) check_self ;; 17) security_check ;; 18) panel_menu ;;
+        19) menu_confirm '将重写并重载本脚本的 Nginx 站点（更新安全模板，网页不变）。' && security_apply ;;
+        20) log_node ;; 21) uninstall_node ;;
+        22) menu_confirm '将更换自有域名的随机网页（节点信息与证书不变）。' && website_random ;;
+        23) cert_command token ;;
         24) manager_update ;; *) return 2 ;;
     esac
 }

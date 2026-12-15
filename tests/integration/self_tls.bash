@@ -127,6 +127,15 @@ curl() {
     fi
     command curl "${args[@]}"
 }
+# transport_record 已从脚本移除（不再产生新的传输切换）；测试用它构造旧版本留下的恢复记录。
+transport_record() {
+    local dir="$1" active="$2" next_marker="$3" old_cfg new_cfg old_marker new_marker
+    old_cfg="$(transport_digest "$dir/config.json")" && new_cfg="$(transport_digest "$dir/transport.json")" \
+        && old_marker="$(transport_digest "$dir/.vless-reality-owned")" && new_marker="$(transport_digest "$next_marker")" || return 1
+    jq -n --arg old_cfg "$old_cfg" --arg new_cfg "$new_cfg" --arg old_marker "$old_marker" --arg new_marker "$new_marker" --argjson active "$active" \
+        '{schema:"vless-reality-transport-1",old_cfg:$old_cfg,new_cfg:$new_cfg,old_marker:$old_marker,new_marker:$new_marker,active:$active}' \
+        > "$dir/transport-state.json"
+}
 # 地址模式切换已移除：模拟旧版本留下的模式，并用 addr refresh 刷新公网 IP。
 legacy_address() {
     ADDR_MODE="$1"; ADDR_DOMAIN="${2:-}"; write_marker; show_node >/dev/null
