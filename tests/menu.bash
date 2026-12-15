@@ -72,7 +72,28 @@ for legacy in 2 12 20 27 refresh-ip fallback-limit; do
     [[ "$rc" == 2 ]] && ! grep -qxE 'uninstall|install-self|refresh-ip|security-apply' <<< "$output" || { echo "应拒绝：$legacy"; exit 1; }
 done
 [[ "$(menu_action 18)" == panel && "$(main handoff)" == handoff && "$(main takeback)" == takeback ]]
-[[ "$(menu_action 19)" == security-apply && "$(menu_action 22)" == website-random ]]
+# 菜单里会直接修改的 19、22 先确认：拒绝时不执行，确认后才执行；命令行不确认。
+confirm() { say "$1"; [[ "${TEST_CONFIRM:-n}" == y ]]; }
+for item in 19 22; do
+    output="$(menu_action "$item" 2>&1)" && exit 1
+    [[ "$output" == *'确定执行？[y/N]'*'已取消，未做任何修改。'* && "$output" != *security-apply* && "$output" != *website-random* ]] || { printf '%s\n' "$output"; exit 1; }
+done
+[[ "$(TEST_CONFIRM=y menu_action 19)" == *'重写并重载本脚本的 Nginx 站点'*security-apply ]]
+[[ "$(TEST_CONFIRM=y menu_action 22)" == *'更换自有域名的随机网页'*website-random ]]
+[[ "$(main security-apply)" == security-apply && "$(main website-random)" == website-random ]]
+# 菜单 11：回车即升级并重启 Xray，先确认。
+(
+    source <(sed -n '/^update_menu() {/,/^}/p' "$ROOT/install.sh")
+    load_metadata() { :; }; handoff_guard() { :; }; panel_running_guard() { :; }; installed_version() { printf '26.0.0'; }
+    update_node() { say "update-node ${1:-latest}"; }
+    output="$(printf '\n' | update_menu 2>&1)"
+    [[ "$output" == *'升级 Xray 到最新稳定版并重启 Xray'*'已取消'* && "$output" != *update-node* ]] || { printf '%s\n' "$output"; exit 1; }
+    [[ "$(printf 'v26.1.18\n' | TEST_CONFIRM=y update_menu 2>&1)" == *'切换到 Xray v26.1.18'*'update-node v26.1.18' ]]
+    [[ "$(printf '\n' | TEST_CONFIRM=y update_menu 2>&1)" == *'update-node latest' ]]
+)
+unset -f confirm
+# 菜单顶部提示已重新编号。
+[[ "$(show_menu)" == *'v3.0 起菜单已重新编号'* ]]
 [[ "$(main website-random)" == website-random ]]
 [[ "$(menu_action 23)" == cert-token && "$(main cert token)" == cert-token ]]
 [[ "$(menu_action 14)" == cert-status && "$(menu_action 15)" == cert-renew-test ]]
@@ -95,7 +116,7 @@ printf -v child_command 'bash %q --child-uninstall' "$ROOT/tests/menu.bash"
 output="$(printf '21\n' | script -q -e -c "$child_command" /dev/null)"
 [[ "$output" == *'TEST: uninstall'* && "$output" != *'按回车返回主菜单'* ]]
 printf -v child_command 'bash %q --child-website' "$ROOT/tests/menu.bash"
-output="$(printf '22\n\n00\n' | script -q -e -c "$child_command" /dev/null)"
+output="$(printf '22\ny\n\n00\n' | script -q -e -c "$child_command" /dev/null)"
 [[ "$output" == *'TEST: website-random'* && "$output" == *'按回车返回主菜单'* ]]
 printf -v child_command 'bash %q --child-token' "$ROOT/tests/menu.bash"
 output="$(printf '23\n\n00\n' | script -q -e -c "$child_command" /dev/null)"

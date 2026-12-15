@@ -40,6 +40,15 @@ systemctl() {
     esac
 }
 wait_service() { [[ "$FAIL_STAGE" != listen || "$(config_transport)" != xhttp ]]; }
+# transport_record 已从脚本移除（不再产生新的传输切换）；测试用它构造旧版本留下的恢复记录。
+transport_record() {
+    local dir="$1" active="$2" next_marker="$3" old_cfg new_cfg old_marker new_marker
+    old_cfg="$(transport_digest "$dir/config.json")" && new_cfg="$(transport_digest "$dir/transport.json")" \
+        && old_marker="$(transport_digest "$dir/.vless-reality-owned")" && new_marker="$(transport_digest "$next_marker")" || return 1
+    jq -n --arg old_cfg "$old_cfg" --arg new_cfg "$new_cfg" --arg old_marker "$old_marker" --arg new_marker "$new_marker" --argjson active "$active" \
+        '{schema:"vless-reality-transport-1",old_cfg:$old_cfg,new_cfg:$new_cfg,old_marker:$old_marker,new_marker:$new_marker,active:$active}' \
+        > "$dir/transport-state.json"
+}
 # 模拟旧版本把已有节点切换为 XHTTP 后的配置（本版本不再提供切换）。
 to_xhttp() {
     jq --arg path "$1" '.inbounds[0] |= (.streamSettings.network="xhttp" | .streamSettings.xhttpSettings={path:$path,mode:"auto"} | del(.settings.clients[].flow))' \
