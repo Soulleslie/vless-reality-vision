@@ -98,6 +98,8 @@ for attempt in 1 2 3 4 5; do
         printf 'REALITY + Vision 握手通过（本地回环目标被 Xray 规则阻断）\n'
         exit 0
     fi
+    # 机器繁忙时 Xray 启动或写日志较慢；不等待的话 5 次尝试可能在毫秒内耗尽。
+    sleep 1
 done
 printf 'REALITY + Vision 握手失败\n' >&2
 sed -n '1,100p' "$TEST_DIR/server.log" >&2
