@@ -7,6 +7,7 @@ permissions:
   contents: read
 jobs:
   verify:
+    name: verify (${{ matrix.os }})
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
